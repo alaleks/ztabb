@@ -361,6 +361,7 @@ pub const App = struct {
             // chance to arrive before this frame is drawn.
             if (had_input) self.tabs.awaitEcho(ECHO_WAIT_MS);
             const had_output = self.tabs.pumpAll();
+            if (had_output) self.takeClipboards();
             const scrolled = self.autoScroll();
             // Animated labels need regular frames while they are moving.
             const connecting = self.tabs.anyConnecting() or self.marqueeRunning();
@@ -823,7 +824,12 @@ pub const App = struct {
 
     fn onMouseUp(self: *App, ev: sdl.MouseButtonEvent) void {
         self.traceMouse("up", ev.y * self.density);
+        const was_dragging = self.dragging;
         self.dragging = false;
+        // Shift+click on a link, without dragging, opens it.
+        if (was_dragging and ev.button == sdl.BUTTON_LEFT and shiftHeld()) {
+            if (self.selection) |sel| if (!sel.active) self.openLinkAt(sel.anchor_row, sel.anchor_col);
+        }
         const was_tab_drag = self.tab_drag != null and ev.button == sdl.BUTTON_LEFT;
         if (ev.button == sdl.BUTTON_LEFT) self.tab_drag = null;
         self.swallowed_press = null;
@@ -1240,6 +1246,32 @@ pub const App = struct {
         sdl.setClipboardText(@ptrCast(buf.ptr));
         if (traceOn()) std.debug.print("ZTRACE copy: took {d} bytes\n", .{text.len});
         self.showToast("copied {d} chars", .{text.len});
+    }
+
+    /// Opens the URL at an absolute row and column of the focused pane.
+    fn openLinkAt(self: *App, row: u32, col: u32) void {
+        const tab = self.tabs.active() orelse return;
+        var buf: [4096]u8 = undefined;
+        const url = term.urlAt(&tab.active().terminal, row, col, &buf) orelse return;
+        var z: [buf.len + 1]u8 = undefined;
+        @memcpy(z[0..url.len], url);
+        z[url.len] = 0;
+        if (!sdl.openURL(@ptrCast(&z))) self.showToast("could not open link", .{});
+    }
+
+    /// Puts text programs copied with OSC 52 on the clipboard. Any pane may
+    /// copy, not only the visible one: a copy is never sent to the background.
+    fn takeClipboards(self: *App) void {
+        for (self.tabs.items[0..self.tabs.count]) |*tab| {
+            var ids: [panes.MAX_PANES]u8 = undefined;
+            for (tab.paneIds(&ids)) |id| {
+                const p = tab.pane(id) orelse continue;
+                const text = p.terminal.takeClipboard() orelse continue;
+                defer self.gpa.free(text);
+                sdl.setClipboardText(text.ptr);
+                self.showToast("copied {d} chars", .{text.len});
+            }
+        }
     }
 
     // -- ssh picker --------------------------------------------------------

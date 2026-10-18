@@ -84,6 +84,8 @@ const ParseState = enum {
 
 pub const MAX_PARAMS = 16;
 pub const MAX_TITLE = 128;
+/// Largest OSC 52 payload accepted, in base64 bytes: a few megabytes of text.
+pub const MAX_CLIPBOARD = 8 << 20;
 
 pub const Terminal = struct {
     gpa: std.mem.Allocator,
@@ -157,6 +159,13 @@ pub const Terminal = struct {
     csi_private: u8 = 0,
     osc_buf: [MAX_TITLE]u8 = @splat(0),
     osc_len: usize = 0,
+    /// OSC 52 is the one string too long for `osc_buf`, so it grows here.
+    osc52: bool = false,
+    osc52_buf: std.ArrayListUnmanaged(u8) = .empty,
+    /// Text a program copied with OSC 52, waiting for the caller to put it on
+    /// the clipboard. This is how a program that owns the mouse -- Claude Code
+    /// over ssh, vim, tmux -- copies its own selection.
+    clipboard: ?[:0]u8 = null,
     /// Partially received UTF-8 sequence carried across `write` calls.
     utf8: [4]u8 = @splat(0),
     utf8_len: u3 = 0,
@@ -209,6 +218,8 @@ pub const Terminal = struct {
     }
 
     pub fn deinit(self: *Terminal) void {
+        self.osc52_buf.deinit(self.gpa);
+        if (self.clipboard) |c| self.gpa.free(c);
         if (self.alt) |a| self.gpa.free(a);
         self.gpa.free(self.alt_wrapped);
         self.gpa.free(self.sb_wrapped);
@@ -1149,6 +1160,7 @@ pub const Terminal = struct {
             },
             ']' => {
                 self.osc_len = 0;
+                self.osc52 = false;
                 self.state = .osc;
             },
             'P', 'X', '^', '_' => self.state = .dcs,
@@ -1433,17 +1445,33 @@ pub const Terminal = struct {
         }
         if (byte == 0x18 or byte == 0x1A) { // CAN / SUB abort the string
             self.osc_len = 0;
+            self.osc52 = false;
+            self.osc52_buf.clearAndFree(self.gpa);
             self.state = .ground;
+            return;
+        }
+        if (self.osc52) {
+            if (self.osc52_buf.items.len < MAX_CLIPBOARD)
+                self.osc52_buf.append(self.gpa, byte) catch {};
             return;
         }
         if (self.osc_len < self.osc_buf.len) {
             self.osc_buf[self.osc_len] = byte;
             self.osc_len += 1;
         }
+        if (self.osc_len == 3 and std.mem.eql(u8, self.osc_buf[0..3], "52;")) self.osc52 = true;
     }
 
-    /// OSC 0, 1 and 2 all carry a window/icon title; anything else is ignored.
+    /// OSC 0, 1 and 2 all carry a window/icon title; 52 copies to the
+    /// clipboard; anything else is ignored.
     fn finishOsc(self: *Terminal) void {
+        if (self.osc52) {
+            self.osc52 = false;
+            self.osc_len = 0;
+            self.finishClipboard(self.osc52_buf.items);
+            self.osc52_buf.clearAndFree(self.gpa);
+            return;
+        }
         const s = self.osc_buf[0..self.osc_len];
         self.osc_len = 0;
         const sep = std.mem.indexOfScalar(u8, s, ';') orelse return;
@@ -1457,6 +1485,30 @@ pub const Terminal = struct {
         @memcpy(self.title[0..n], text[0..n]);
         self.title_len = n;
         self.dirty = true;
+    }
+
+    /// `<selection>;<base64>` after the `52;`. A `?` asks to read the
+    /// clipboard back, which is refused: anything on a remote host could
+    /// then quietly read whatever was copied here.
+    fn finishClipboard(self: *Terminal, s: []const u8) void {
+        const sep = std.mem.indexOfScalar(u8, s, ';') orelse return;
+        const data = s[sep + 1 ..];
+        if (std.mem.eql(u8, data, "?")) return;
+        const dec = std.base64.standard.Decoder;
+        const n = dec.calcSizeForSlice(data) catch return;
+        const out = self.gpa.allocSentinel(u8, n, 0) catch return;
+        dec.decode(out, data) catch {
+            self.gpa.free(out);
+            return;
+        };
+        if (self.clipboard) |old| self.gpa.free(old);
+        self.clipboard = out;
+    }
+
+    /// Hands over text copied with OSC 52, if any. The caller frees it.
+    pub fn takeClipboard(self: *Terminal) ?[:0]u8 {
+        defer self.clipboard = null;
+        return self.clipboard;
     }
 
     fn feedString(self: *Terminal, byte: u8) void {
@@ -1614,6 +1666,64 @@ pub fn selectedText(t: *const Terminal, sel: Selection, buf: []u8) []const u8 {
         }
     }
     return buf[0..n];
+}
+
+/// The URL under absolute row `row`, column `col`, if the cell is part of one.
+///
+/// Followed across soft wraps, so a link the terminal folded opens whole.
+/// `buf` holds the line one byte per cell; a line longer than it is cut.
+pub fn urlAt(t: *const Terminal, row: u32, col: u32, buf: []u8) ?[]const u8 {
+    if (row >= t.absRows() or col >= t.cols) return null;
+    var start = row;
+    while (start > 0 and t.srcWrapped(start - 1)) start -= 1;
+    const span = t.logicalAt(start, t.absRows()).rows;
+
+    // URLs are ASCII; anything else is treated as a break between words.
+    var n: usize = 0;
+    var r = start;
+    fill: while (r < start + span) : (r += 1) {
+        for (t.srcRow(r)) |c| {
+            if (n == buf.len) break :fill;
+            buf[n] = if (c.ch > ' ' and c.ch < 0x7f) @intCast(c.ch) else ' ';
+            n += 1;
+        }
+    }
+    const at = @as(usize, row - start) * t.cols + col;
+    if (at >= n or buf[at] == ' ') return null;
+
+    var lo = at;
+    while (lo > 0 and buf[lo - 1] != ' ') lo -= 1;
+    var hi = at;
+    while (hi < n and buf[hi] != ' ') hi += 1;
+
+    const word = buf[lo..hi];
+    const sep = std.mem.indexOf(u8, word, "://") orelse return null;
+    var b = sep;
+    while (b > 0 and std.ascii.isAlphabetic(word[b - 1])) b -= 1;
+    const scheme = word[b..sep];
+    const allowed = [_][]const u8{ "http", "https", "ftp", "file" };
+    for (allowed) |a| {
+        if (std.ascii.eqlIgnoreCase(scheme, a)) break;
+    } else return null;
+
+    var url = word[b..];
+    // Sentence punctuation and a closing bracket the URL never opened belong
+    // to the text around it, as in "(see https://x.y/z)."
+    while (url.len > 0) {
+        const last = url[url.len - 1];
+        const strip = switch (last) {
+            '.', ',', ';', ':', '!', '?', '\'', '"' => true,
+            ')' => std.mem.count(u8, url, "(") < std.mem.count(u8, url, ")"),
+            ']' => std.mem.count(u8, url, "[") < std.mem.count(u8, url, "]"),
+            '>' => true,
+            else => false,
+        };
+        if (!strip) break;
+        url = url[0 .. url.len - 1];
+    }
+    const url_lo = lo + b;
+    if (at < url_lo or at >= url_lo + url.len or url.len <= scheme.len + 3) return null;
+    return url;
 }
 
 /// An upper bound for the UTF-8 bytes `selectedText` can write. Each terminal
@@ -2729,6 +2839,46 @@ test "an unrelated OSC code leaves the title alone" {
     t.write("\x1b]0;keep\x07");
     t.write("\x1b]52;c;cGF5bG9hZA==\x07");
     try testing.expectEqualStrings("keep", t.titleSlice());
+}
+
+test "OSC 52 puts decoded text on the clipboard, and is never read back" {
+    var t = try testTerm(20, 2);
+    defer t.deinit();
+    t.write("\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+    const got = t.takeClipboard().?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("hello world", got);
+    try testing.expect(t.takeClipboard() == null);
+
+    // Split across writes and terminated by ST, as a pty read may deliver it.
+    t.write("\x1b]52;;aGk");
+    t.write("=\x1b\\");
+    const split = t.takeClipboard().?;
+    defer testing.allocator.free(split);
+    try testing.expectEqualStrings("hi", split);
+
+    t.write("\x1b]52;c;?\x07");
+    t.write("\x1b]52;c;!!!\x07");
+    try testing.expect(t.takeClipboard() == null);
+    try testing.expectEqualStrings("", t.titleSlice());
+}
+
+test "urlAt finds the link under a cell, across a soft wrap" {
+    var t = try testTerm(20, 3);
+    defer t.deinit();
+    t.write("see (https://example.com/a_b).");
+    var buf: [256]u8 = undefined;
+    // Column 10 on the first row and column 2 on the wrapped second row.
+    try testing.expectEqualStrings("https://example.com/a_b", urlAt(&t, 0, 10, &buf).?);
+    try testing.expectEqualStrings("https://example.com/a_b", urlAt(&t, 1, 2, &buf).?);
+    try testing.expect(urlAt(&t, 0, 1, &buf) == null); // "see"
+    try testing.expect(urlAt(&t, 1, 9, &buf) == null); // the trailing ")."
+
+    var u = try testTerm(30, 2);
+    defer u.deinit();
+    u.write("javascript://x ftp://h/f");
+    try testing.expect(urlAt(&u, 0, 3, &buf) == null);
+    try testing.expectEqualStrings("ftp://h/f", urlAt(&u, 0, 17, &buf).?);
 }
 
 test "an over-long OSC title is truncated, not overflowed" {

@@ -279,6 +279,7 @@ extern "c" fn SDL_GetPointerProperty(props: u32, name: [*:0]const u8, default_va
 extern "c" fn SDL_GetModState() u16;
 extern "c" fn SDL_GetClipboardText() [*:0]u8;
 extern "c" fn SDL_SetClipboardText(text: [*:0]const u8) bool;
+extern "c" fn SDL_OpenURL(url: [*:0]const u8) bool;
 extern "c" fn SDL_free(mem: ?*anyopaque) void;
 extern "c" fn SDL_GetTicks() u64;
 extern "c" fn SDL_Delay(ms: u32) void;
@@ -496,6 +497,11 @@ pub fn freeClipboardText(text: [:0]u8) void {
 
 pub fn setClipboardText(text: [*:0]const u8) void {
     _ = SDL_SetClipboardText(text);
+}
+
+/// Opens `url` in the system's default handler. Returns false on failure.
+pub fn openURL(url: [*:0]const u8) bool {
+    return SDL_OpenURL(url);
 }
 
 /// The modifier keys held right now. Mouse events do not carry them, and
