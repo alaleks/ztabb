@@ -1670,13 +1670,17 @@ pub fn selectedText(t: *const Terminal, sel: Selection, buf: []u8) []const u8 {
 
 /// The URL under absolute row `row`, column `col`, if the cell is part of one.
 ///
-/// Followed across soft wraps, so a link the terminal folded opens whole.
+/// Followed across wraps, so a link folded at the edge opens whole -- also
+/// when the program folded it itself with a real newline, as Claude Code and
+/// other full-screen programs do, which leaves no soft-wrap flag behind.
 /// `buf` holds the line one byte per cell; a line longer than it is cut.
 pub fn urlAt(t: *const Terminal, row: u32, col: u32, buf: []u8) ?[]const u8 {
     if (row >= t.absRows() or col >= t.cols) return null;
     var start = row;
-    while (start > 0 and t.srcWrapped(start - 1)) start -= 1;
-    const span = t.logicalAt(start, t.absRows()).rows;
+    while (start > 0 and joinsNext(t, start - 1)) start -= 1;
+    var end = row + 1;
+    while (end < t.absRows() and joinsNext(t, end - 1)) end += 1;
+    const span = end - start;
 
     // URLs are ASCII; anything else is treated as a break between words.
     var n: usize = 0;
@@ -1724,6 +1728,19 @@ pub fn urlAt(t: *const Terminal, row: u32, col: u32, buf: []u8) ?[]const u8 {
     const url_lo = lo + b;
     if (at < url_lo or at >= url_lo + url.len or url.len <= scheme.len + 3) return null;
     return url;
+}
+
+/// Whether row `r` runs on into the next one: wrapped by the terminal, or
+/// text that fills it to the last column with more starting the next row.
+fn joinsNext(t: *const Terminal, r: u32) bool {
+    if (t.srcWrapped(r)) return true;
+    if (r + 1 >= t.absRows()) return false;
+    const isText = struct {
+        fn f(c: Cell) bool {
+            return c.ch > ' ' and c.ch < 0x7f;
+        }
+    }.f;
+    return isText(t.srcRow(r)[t.cols - 1]) and isText(t.srcRow(r + 1)[0]);
 }
 
 /// An upper bound for the UTF-8 bytes `selectedText` can write. Each terminal
@@ -2873,6 +2890,13 @@ test "urlAt finds the link under a cell, across a soft wrap" {
     try testing.expectEqualStrings("https://example.com/a_b", urlAt(&t, 1, 2, &buf).?);
     try testing.expect(urlAt(&t, 0, 1, &buf) == null); // "see"
     try testing.expect(urlAt(&t, 1, 9, &buf) == null); // the trailing ")."
+
+    // Folded by the program with a hard newline rather than by the terminal.
+    var h = try testTerm(10, 3);
+    defer h.deinit();
+    h.write("https://ex\r\nample.com\r\nnext");
+    try testing.expectEqualStrings("https://example.com", urlAt(&h, 0, 2, &buf).?);
+    try testing.expectEqualStrings("https://example.com", urlAt(&h, 1, 3, &buf).?);
 
     var u = try testTerm(30, 2);
     defer u.deinit();
