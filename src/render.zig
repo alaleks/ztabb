@@ -21,8 +21,7 @@ pub const PAD_X_CELLS: f32 = 0.75;
 pub const PAD_Y_CELLS: f32 = 0.5;
 /// Preferred width of a tab, in character cells.
 pub const TAB_WIDTH_CELLS: u32 = 22;
-/// A tab narrower than this loses its close button; below it there is no room
-/// for a label as well.
+/// Minimum tab width, including room for its close button.
 const TAB_MIN_CELLS: u32 = 8;
 const TAB_CLOSE_CELLS: u32 = 3;
 const PLUS_CELLS: u32 = 3;
@@ -93,11 +92,6 @@ pub const TabBar = struct {
         return self.plusX() + self.plusWidth();
     }
 
-    /// True when tabs are wide enough to carry a close button.
-    pub fn hasClose(self: TabBar) bool {
-        return self.tabWidth() >= self.cell_w * @as(f32, @floatFromInt(TAB_MIN_CELLS + TAB_CLOSE_CELLS));
-    }
-
     pub fn closeX(self: TabBar, i: usize) f32 {
         return self.tabX(i) + self.tabWidth() - self.cell_w * @as(f32, @floatFromInt(TAB_CLOSE_CELLS));
     }
@@ -114,7 +108,7 @@ pub const TabBar = struct {
         if (tw <= 0) return .none;
         const i: usize = @intFromFloat(x / tw);
         if (i >= self.count) return .none;
-        if (self.hasClose() and x >= self.closeX(i)) return .{ .close = i };
+        if (x >= self.closeX(i)) return .{ .close = i };
         return .{ .tab = i };
     }
 };
@@ -723,10 +717,7 @@ pub const Renderer = struct {
             // The label is set in the smaller interface face, so its budget is
             // counted in that cell rather than the terminal's.
             const label_x = x + TAB_PAD_CELLS * cw + self.iconDrawSize() + TAB_GAP_CELLS * cw;
-            const room = tab_w - (label_x - x) - if (bar.hasClose())
-                cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS))
-            else
-                cw / 2;
+            const room = tab_w - (label_x - x) - cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS));
             // A tab still waiting on its connection keeps a turning mark to
             // the right of its name, so the label has to give up the room.
             const spin_room = if (tab.connecting) self.spinnerWidth() else 0;
@@ -772,17 +763,15 @@ pub const Renderer = struct {
                 );
             }
 
-            if (bar.hasClose()) {
-                self.drawIcon(
-                    .close,
-                    bar.closeX(i),
-                    top,
-                    cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS)),
-                    bar_h,
-                    if (is_active) th.tab_active_fg else th.tab_inactive_fg,
-                    0.85,
-                );
-            }
+            self.drawIcon(
+                .close,
+                bar.closeX(i),
+                top,
+                cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS)),
+                bar_h,
+                if (is_active) th.tab_active_fg else th.tab_inactive_fg,
+                0.85,
+            );
         }
 
         // "+" opens a shell tab; the caret beside it drops down the SSH host
@@ -881,10 +870,7 @@ pub const Renderer = struct {
         const cw: f32 = @floatFromInt(self.cellW());
         const tab_w = bar.tabWidth();
         const label_x = TAB_PAD_CELLS * cw + self.iconDrawSize() + TAB_GAP_CELLS * cw;
-        const room = tab_w - label_x - if (bar.hasClose())
-            cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS))
-        else
-            cw / 2;
+        const room = tab_w - label_x - cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS));
         return @intFromFloat(@max(0, room / self.uiCellW()));
     }
 
@@ -1746,16 +1732,25 @@ test "clicking a tab selects it" {
 
 test "clicking the right edge of a tab closes it" {
     const bar = testBar(3, 800);
-    try testing.expect(bar.hasClose());
     try testing.expectEqual(@as(usize, 1), bar.hit(bar.closeX(1) + 2, 8).close);
     // Just left of the close box is still a plain selection.
     try testing.expectEqual(@as(usize, 1), bar.hit(bar.closeX(1) - 2, 8).tab);
 }
 
-test "narrow tabs drop the close button rather than overlap the label" {
-    const bar = testBar(100, 400);
-    try testing.expect(!bar.hasClose());
-    try testing.expectEqual(@as(usize, 0), bar.hit(4, 8).tab);
+test "narrow tabs keep a clickable close button" {
+    const bar = testBar(9, 800);
+    for (0..bar.count) |i| {
+        try testing.expectEqual(Hit{ .close = i }, bar.hit(bar.closeX(i) + 2, 8));
+        try testing.expectEqual(Hit{ .tab = i }, bar.hit(bar.closeX(i) - 2, 8));
+    }
+}
+
+test "minimum-width tabs keep separate close and selection targets" {
+    const bar = testBar(tabs_mod.MAX_TABS, 400);
+    try testing.expectEqual(Hit{ .tab = 0 }, bar.hit(4, 8));
+    try testing.expectEqual(Hit{ .close = 0 }, bar.hit(bar.closeX(0) + 2, 8));
+    try testing.expectEqual(Hit.new_tab, bar.hit(bar.plusX() + 4, 8));
+    try testing.expectEqual(Hit.ssh_menu, bar.hit(bar.sshX() + 4, 8));
 }
 
 test "clicking the plus button asks for a new tab" {
