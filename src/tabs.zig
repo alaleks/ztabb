@@ -354,6 +354,16 @@ pub const Tabs = struct {
         }
     }
 
+    /// Closes a half-open range, from the end so indices stay valid.
+    pub fn closeRange(self: *Tabs, start: usize, end: usize) Error!void {
+        if (start > end or end > self.count) return error.InvalidIndex;
+        var i = end;
+        while (i > start) {
+            i -= 1;
+            try self.closeTab(i);
+        }
+    }
+
     pub fn switchTo(self: *Tabs, idx: usize) Error!void {
         if (idx >= self.count) return error.InvalidIndex;
         self.active_idx = idx;
@@ -919,6 +929,32 @@ test "closeTab rejects an out-of-range index" {
     _ = try addTestTab(&tabs, "a", 80, 24);
     try testing.expectError(error.InvalidIndex, tabs.closeTab(5));
     try testing.expectEqual(@as(usize, 1), tabs.count);
+}
+
+test "closing tab ranges preserves the current tab or leaves a safe empty list" {
+    const cases = .{
+        .{ 0, 2, "cde", 0 },
+        .{ 3, 5, "abc", 2 },
+        .{ 0, 5, "", 0 },
+        .{ 0, 0, "abcde", 2 },
+        .{ 5, 5, "abcde", 2 },
+    };
+    inline for (cases) |case| {
+        var tabs = Tabs.init(testing.allocator);
+        defer tabs.deinit();
+        for ("abcde") |name| _ = try addTestTab(&tabs, &.{name}, 10, 4);
+        try tabs.switchTo(2);
+        try tabs.closeRange(case[0], case[1]);
+        try testing.expectEqual(case[2].len, tabs.count);
+        try testing.expectEqual(@as(usize, case[3]), tabs.active_idx);
+        for (case[2], 0..) |name, i| {
+            try testing.expectEqualStrings(&.{name}, tabs.items[i].profileName());
+        }
+        if (tabs.count == 0) try testing.expect(tabs.active() == null);
+        try testing.expectError(error.InvalidIndex, tabs.closeRange(1, 0));
+        try testing.expectError(error.InvalidIndex, tabs.closeRange(0, tabs.count + 1));
+        try testing.expectEqual(case[2].len, tabs.count);
+    }
 }
 
 test "next and prev wrap around and are safe when empty" {

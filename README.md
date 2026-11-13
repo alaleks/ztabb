@@ -107,6 +107,7 @@ stays with the shell.
 - **Ctrl+C** copies when there is a selection, interrupts otherwise.
 - **Shift+drag** selects text while a program (vim, an agent) owns the mouse.
 - **Right-click** opens a menu: copy, paste, split, close.
+- **Right-click a tab** to close it, all tabs, or tabs to its left or right. Closing all tabs exits the window.
 - `ZTABB_THEME=light ztabb` starts in the light theme.
 
 ## Build from source

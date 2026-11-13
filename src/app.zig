@@ -133,7 +133,7 @@ pub const App = struct {
     };
 
     /// What the right-button menu offers. Ordered as the menu draws them.
-    const MenuItem = enum { copy, paste, split_right, split_down, close_pane };
+    const MenuItem = enum { copy, paste, split_right, split_down, close_pane, close_tab, close_left, close_right, close_all };
 
     const menu_labels = [_][]const u8{
         "Copy",
@@ -141,14 +141,28 @@ pub const App = struct {
         "Split right",
         "Split down",
         "Close pane",
+        "Close tab",
+        "Close tabs to left",
+        "Close tabs to right",
+        "Close all tabs",
     };
+    const tab_menu_start = @backingInt(MenuItem.close_tab);
     /// The longest label, in cells, which is what sets the menu's width.
-    const menu_cells: u32 = 11;
+    const menu_cells: u32 = 19;
 
     const MenuState = struct {
         x: f32,
         y: f32,
         hovered: ?usize = null,
+        tabs: bool = false,
+
+        fn start(self: MenuState) usize {
+            return if (self.tabs) tab_menu_start else 0;
+        }
+
+        fn end(self: MenuState) usize {
+            return if (self.tabs) menu_labels.len else tab_menu_start;
+        }
     };
 
     const Toast = struct {
@@ -594,7 +608,7 @@ pub const App = struct {
         // A menu already open takes the next click, whichever button it is.
         if (self.menu) |m| {
             const box = self.menuBox(m);
-            if (box.hit(x, y)) |i| self.runMenuItem(@fromBackingInt(@intCast(i)));
+            if (box.hit(x, y)) |i| self.runMenuItem(@fromBackingInt(@intCast(m.start() + i)));
             self.menu = null;
             self.ui_dirty = true;
             return;
@@ -625,10 +639,18 @@ pub const App = struct {
         self.traceMouse("down", y);
 
         if (ev.button == sdl.BUTTON_RIGHT) {
-            // The right button opens the menu over the terminal only; the tab
-            // bar and the title belong to the window.
-            if (y < self.chromeH()) return;
-            self.menu = .{ .x = x, .y = y };
+            if (y < self.title_h) return;
+            const over_tabs = y < self.chromeH();
+            if (over_tabs) {
+                const bar = self.renderer.tabBar(self.tabs.count, @floatFromInt(self.win_w));
+                const idx = switch (bar.hit(x, y - self.title_h)) {
+                    .tab, .close => |i| i,
+                    else => return,
+                };
+                self.tabs.switchTo(idx) catch return;
+                self.clearSelection();
+            }
+            self.menu = .{ .x = x, .y = y, .tabs = over_tabs };
             self.ui_dirty = true;
             return;
         }
@@ -848,8 +870,8 @@ pub const App = struct {
     /// The geometry of the open menu.
     fn menuBox(self: *const App, m: MenuState) rnd.Menu {
         return self.renderer.menuAt(
-            menu_labels.len,
-            menu_cells,
+            m.end() - m.start(),
+            if (m.tabs) menu_cells else 11,
             m.x,
             m.y,
             @floatFromInt(self.win_w),
@@ -868,6 +890,10 @@ pub const App = struct {
             tab != null,
             tab != null,
             many_panes or tab != null,
+            tab != null,
+            tab != null and self.tabs.active_idx > 0,
+            tab != null and self.tabs.active_idx + 1 < self.tabs.count,
+            tab != null,
         };
     }
 
@@ -881,6 +907,21 @@ pub const App = struct {
             .split_down => self.splitPane(.vertical),
             .close_pane => {
                 self.tabs.closeActivePane() catch {};
+                self.clearSelection();
+                if (self.tabs.count == 0) self.running = false;
+            },
+            .close_tab, .close_left, .close_right, .close_all => {
+                const start = switch (item) {
+                    .close_tab => self.tabs.active_idx,
+                    .close_right => self.tabs.active_idx + 1,
+                    else => 0,
+                };
+                const end = switch (item) {
+                    .close_tab => self.tabs.active_idx + 1,
+                    .close_left => self.tabs.active_idx,
+                    else => self.tabs.count,
+                };
+                self.tabs.closeRange(start, end) catch return;
                 self.clearSelection();
                 if (self.tabs.count == 0) self.running = false;
             },
@@ -1487,7 +1528,7 @@ pub const App = struct {
         }
         if (self.menu) |m| {
             const on = self.menuEnabled();
-            self.renderer.drawMenu(self.menuBox(m), &menu_labels, &on, m.hovered, th_);
+            self.renderer.drawMenu(self.menuBox(m), menu_labels[m.start()..m.end()], on[m.start()..m.end()], m.hovered, th_);
         }
         if (self.toast) |t| {
             self.renderer.drawToast(t.buf[0..t.len], th_, width, self.chromeH());
@@ -1580,6 +1621,31 @@ fn previousUtf8Start(text: []const u8) usize {
     var at = text.len - 1;
     while (at > 0 and text[at] & 0xc0 == 0x80) at -= 1;
     return at;
+}
+
+test "tab menu disables closing absent neighbours" {
+    var app: App = undefined;
+    app.tabs = tabs_mod.Tabs.init(std.testing.allocator);
+    app.selection = null;
+    const left = @backingInt(App.MenuItem.close_left);
+    const right = @backingInt(App.MenuItem.close_right);
+    const all = @backingInt(App.MenuItem.close_all);
+    var on = app.menuEnabled();
+    try std.testing.expect(!on[left] and !on[right] and !on[all]);
+
+    app.tabs.count = 3;
+    for (app.tabs.items[0..3]) |*tab| tab.tree = panes.Tree.single();
+    for (0..3) |i| {
+        app.tabs.active_idx = i;
+        on = app.menuEnabled();
+        try std.testing.expectEqual(i > 0, on[left]);
+        try std.testing.expectEqual(i < 2, on[right]);
+        try std.testing.expect(on[all]);
+    }
+
+    const menu = App.MenuState{ .x = 0, .y = 0, .tabs = true };
+    try std.testing.expectEqualStrings("Close tab", App.menu_labels[menu.start()]);
+    try std.testing.expectEqual(@as(usize, 4), menu.end() - menu.start());
 }
 
 test "SSH picker search is ASCII case insensitive" {
