@@ -55,6 +55,12 @@ pub const Attrs = packed struct {
     wide: bool = false,
 };
 
+pub const CursorStyle = enum(u8) {
+    block,
+    underline,
+    bar,
+};
+
 pub const Cell = struct {
     ch: u21 = ' ',
     fg: Color = .default,
@@ -104,6 +110,8 @@ pub const Terminal = struct {
     cursor_row: u32 = 0,
     cursor_col: u32 = 0,
     cursor_visible: bool = true,
+    cursor_style: CursorStyle = .block,
+    cursor_blink: bool = false,
     /// Set by the last printed glyph reaching the right margin; the wrap only
     /// happens when another glyph arrives (DEC "pending wrap").
     wrap_pending: bool = false,
@@ -1296,6 +1304,8 @@ pub const Terminal = struct {
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.cursor_visible = true;
+        self.cursor_style = .block;
+        self.cursor_blink = false;
         self.bracketed_paste = false;
         self.mouse = .{};
         self.wrap_pending = false;
@@ -1419,7 +1429,7 @@ pub const Terminal = struct {
         return (v << 16) | (v << 8) | v;
     }
 
-    fn blend(a: u32, b: u32, t: f32) u32 {
+    pub fn blend(a: u32, b: u32, t: f32) u32 {
         const mix = struct {
             fn f(x: u32, y: u32, k: f32) u32 {
                 const fx = @as(f32, @floatFromInt(x));
@@ -1701,9 +1711,44 @@ pub const Terminal = struct {
     }
 
     fn dispatchCsi(self: *Terminal, final: u8) void {
-        // Ignore sequences carrying intermediate bytes (e.g. DECSCUSR `CSI 2 SP q`,
-        // DECSTR `CSI ! p`) rather than misdispatching them as plain CSI commands.
-        if (self.csi_intermediate != 0) return;
+        if (self.csi_intermediate != 0) {
+            // DECSCUSR (`CSI Ps SP q`): set cursor shape and blink state.
+            if (self.csi_intermediate == ' ' and self.csi_private == 0 and final == 'q') {
+                switch (self.paramRaw(0, 0)) {
+                    0 => {
+                        self.cursor_style = .block;
+                        self.cursor_blink = false;
+                    },
+                    1 => {
+                        self.cursor_style = .block;
+                        self.cursor_blink = true;
+                    },
+                    2 => {
+                        self.cursor_style = .block;
+                        self.cursor_blink = false;
+                    },
+                    3 => {
+                        self.cursor_style = .underline;
+                        self.cursor_blink = true;
+                    },
+                    4 => {
+                        self.cursor_style = .underline;
+                        self.cursor_blink = false;
+                    },
+                    5 => {
+                        self.cursor_style = .bar;
+                        self.cursor_blink = true;
+                    },
+                    6 => {
+                        self.cursor_style = .bar;
+                        self.cursor_blink = false;
+                    },
+                    else => return,
+                }
+                self.dirty = true;
+            }
+            return;
+        }
 
         if (self.csi_private == '?') {
             switch (final) {
@@ -4091,4 +4136,35 @@ test "ASCII fast path matches byte-by-byte parsing across wraps, wide overlaps a
             try testing.expectEqual(a.attrs, b.attrs);
         }
     }
+}
+
+test "DECSCUSR sets cursor shape and blink state" {
+    var t = try testTerm(10, 3);
+    defer t.deinit();
+    try testing.expectEqual(CursorStyle.block, t.cursor_style);
+    try testing.expect(!t.cursor_blink);
+
+    t.write("\x1b[6 q");
+    try testing.expectEqual(CursorStyle.bar, t.cursor_style);
+    try testing.expect(!t.cursor_blink);
+
+    t.write("\x1b[3 q");
+    try testing.expectEqual(CursorStyle.underline, t.cursor_style);
+    try testing.expect(t.cursor_blink);
+
+    t.write("\x1b[5 q");
+    try testing.expectEqual(CursorStyle.bar, t.cursor_style);
+    try testing.expect(t.cursor_blink);
+
+    t.write("\x1b[0 q");
+    try testing.expectEqual(CursorStyle.block, t.cursor_style);
+    try testing.expect(!t.cursor_blink);
+
+    // Other intermediate sequences still do not corrupt state.
+    t.write("\x1b[5 q\x1b[!p");
+    try testing.expectEqual(CursorStyle.bar, t.cursor_style);
+
+    t.reset();
+    try testing.expectEqual(CursorStyle.block, t.cursor_style);
+    try testing.expect(!t.cursor_blink);
 }

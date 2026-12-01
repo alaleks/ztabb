@@ -103,6 +103,9 @@ pub const App = struct {
     wheel_accum: f32 = 0,
     /// When the active pane first entered DECSET 2026 synchronized output.
     sync_since_ms: ?u64 = null,
+    /// Blink phase for DECSCUSR blinking cursors; stays solid while typing.
+    cursor_blink_on: bool = true,
+    cursor_blink_ms: u64 = 0,
     /// The range the mouse is drawing, or has drawn, over the terminal.
     selection: ?term.Selection = null,
     dragging: bool = false,
@@ -405,6 +408,7 @@ pub const App = struct {
             self.expireToast();
 
             const now = sdl.ticks();
+            self.tickCursorBlink(now, had_input);
             // Honour DECSET 2026 (Synchronized Output): while a TUI like agy is
             // mid-frame redraw, briefly hold presenting so half-cleared rows
             // never flash on screen.
@@ -1520,6 +1524,23 @@ pub const App = struct {
         self.ui_dirty = true;
     }
 
+    const CURSOR_BLINK_MS: u64 = 530;
+
+    fn tickCursorBlink(self: *App, now: u64, had_input: bool) void {
+        const blinking = if (self.tabs.active()) |tab| tab.active().terminal.cursor_blink else false;
+        if (!blinking or had_input) {
+            if (!self.cursor_blink_on) self.ui_dirty = true;
+            self.cursor_blink_on = true;
+            self.cursor_blink_ms = now;
+            return;
+        }
+        if (now -| self.cursor_blink_ms >= CURSOR_BLINK_MS) {
+            self.cursor_blink_on = !self.cursor_blink_on;
+            self.cursor_blink_ms = now;
+            self.ui_dirty = true;
+        }
+    }
+
     fn expireToast(self: *App) void {
         const t = self.toast orelse return;
         if (sdl.ticks() >= t.until) {
@@ -1584,6 +1605,10 @@ pub const App = struct {
                     bar_h,
                     overlay,
                     if (focused) self.selection else null,
+                    .{
+                        .focused = focused,
+                        .cursor_phase_on = if (focused and p.terminal.cursor_blink) self.cursor_blink_on else true,
+                    },
                 );
                 p.terminal.dirty = false;
                 if (p.terminal.bell) p.terminal.bell = false;

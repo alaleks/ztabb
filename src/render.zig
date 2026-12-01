@@ -662,6 +662,13 @@ pub const Renderer = struct {
 
     // -- terminal grid -----------------------------------------------------
 
+    /// Per-pane display options passed by the caller so focused vs unfocused
+    /// splits and blinking cursors render without allocating.
+    pub const PaneView = struct {
+        focused: bool = true,
+        cursor_phase_on: bool = true,
+    };
+
     /// Draws one terminal screen below the tab bar.
     ///
     /// `hl` supplies a per-column colour override for the shell input line, or
@@ -674,7 +681,13 @@ pub const Renderer = struct {
         hl: ?HighlightOverlay,
         sel: ?term.Selection,
     ) void {
-        self.drawPane(t, th, .{ .x = 0, .y = 0, .w = t.cols, .h = t.rows }, top, hl, sel);
+        self.drawPane(t, th, .{ .x = 0, .y = 0, .w = t.cols, .h = t.rows }, top, hl, sel, .{});
+    }
+
+    /// Softly dims foreground colours in unfocused split panes so the active
+    /// pane stands out without extra alpha-blend overdraw.
+    fn paneFg(fg: u32, th: *const theme.Theme, focused: bool) u32 {
+        return if (focused) fg else term.Terminal.blend(fg, th.bg, 0.28);
     }
 
     /// Draws one pane's grid at its place in the tab in three GPU-friendly
@@ -688,6 +701,7 @@ pub const Renderer = struct {
         top: f32,
         hl: ?HighlightOverlay,
         sel: ?term.Selection,
+        view: PaneView,
     ) void {
         const cw: f32 = @floatFromInt(self.cellW());
         const ch: f32 = @floatFromInt(self.cellH());
@@ -752,7 +766,7 @@ pub const Renderer = struct {
                 }
                 const bold = cell.attrs.bold;
                 const tex = if (bold) self.bold else self.regular;
-                const fg = resolveCellFg(cell, col, row, th, hl);
+                const fg = paneFg(resolveCellFg(cell, col, row, th, hl), th, view.focused);
                 const x = left + @as(f32, @floatFromInt(col)) * cw;
 
                 // Double-width characters (emoji, CJK) occupy two cells.
@@ -799,7 +813,7 @@ pub const Renderer = struct {
                             while (k < lig.len) : (k += 1) {
                                 const peer = cells[col + k];
                                 if (peer.attrs.bold != bold or
-                                    resolveCellFg(peer, col + k, row, th, hl) != fg or
+                                    paneFg(resolveCellFg(peer, col + k, row, th, hl), th, view.focused) != fg or
                                     resolveCellBg(peer, abs_row, col + k, th, sel) != cell_bg)
                                 {
                                     uniform = false;
@@ -853,12 +867,12 @@ pub const Renderer = struct {
                 const row: u32 = @intCast(ri);
                 const cells = t.viewRow(row);
                 const y = origin + @as(f32, @floatFromInt(row)) * ch;
-                self.drawDecorationRuns(cells, row, left, y + ch - hl_h, cw, hl_h, th, hl, .underline);
-                self.drawDecorationRuns(cells, row, left, y + ch / 2, cw, hl_h, th, hl, .strike);
+                self.drawDecorationRuns(cells, row, left, y + ch - hl_h, cw, hl_h, th, hl, view.focused, .underline);
+                self.drawDecorationRuns(cells, row, left, y + ch / 2, cw, hl_h, th, hl, view.focused, .strike);
             }
         }
 
-        self.drawCursor(t, th, origin, left);
+        self.drawCursor(t, th, origin, left, view);
         self.drawScrollIndicator(t, th, origin, left);
     }
 
@@ -874,6 +888,7 @@ pub const Renderer = struct {
         h: f32,
         th: *const theme.Theme,
         hl: ?HighlightOverlay,
+        focused: bool,
         kind: DecorationKind,
     ) void {
         var col: u32 = 0;
@@ -887,7 +902,7 @@ pub const Renderer = struct {
                 col += 1;
                 continue;
             }
-            const color = resolveCellFg(cell, col, row, th, hl);
+            const color = paneFg(resolveCellFg(cell, col, row, th, hl), th, focused);
             const start = col;
             var span: u32 = if (cell.attrs.wide and col + 1 < cells.len) 2 else 1;
             col += span;
@@ -897,7 +912,7 @@ pub const Renderer = struct {
                     .underline => next.attrs.underline,
                     .strike => next.attrs.strike,
                 };
-                if (!next_active or resolveCellFg(next, col, row, th, hl) != color) break;
+                if (!next_active or paneFg(resolveCellFg(next, col, row, th, hl), th, focused) != color) break;
                 const step: u32 = if (next.attrs.wide and col + 1 < cells.len) 2 else 1;
                 span += step;
                 col += step;
@@ -925,7 +940,14 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawCursor(self: *Renderer, t: *const term.Terminal, th: *const theme.Theme, top: f32, left: f32) void {
+    fn drawCursor(
+        self: *Renderer,
+        t: *const term.Terminal,
+        th: *const theme.Theme,
+        top: f32,
+        left: f32,
+        view: PaneView,
+    ) void {
         // While scrolled back, the cursor belongs to a screen the user is not
         // looking at, so hide it rather than drawing it at the wrong row.
         if (!t.cursor_visible or t.view_offset != 0) return;
@@ -935,13 +957,39 @@ pub const Renderer = struct {
         const y = top + @as(f32, @floatFromInt(t.cursor_row)) * ch;
         const cell = t.cellAt(t.cursor_row, t.cursor_col);
         const span_w: f32 = if (cell.attrs.wide and t.cursor_col + 1 < t.cols) cw * 2 else cw;
-        self.fill(x, y, span_w, ch, th.cursor);
 
-        if (cell.ch == ' ' or cell.ch == 0) return;
-        if (cell.attrs.wide) {
-            if (self.drawDynamicGlyph(cell.ch, true, x, y, span_w, ch, th.cursor_text)) return;
+        if (!view.focused) {
+            // Hollow outline rectangle marks where the inactive pane's cursor
+            // sits without competing with the active pane.
+            const b = self.hairline();
+            const outline = term.Terminal.blend(th.cursor, th.bg, 0.35);
+            self.fill(x, y, span_w, b, outline);
+            self.fill(x, y + ch - b, span_w, b, outline);
+            self.fill(x, y, b, ch, outline);
+            self.fill(x + span_w - b, y, b, ch, outline);
+            return;
         }
-        self.drawGlyph(cell.ch, x, y, th.cursor_text, cell.attrs.bold);
+
+        if (!view.cursor_phase_on) return;
+
+        switch (t.cursor_style) {
+            .block => {
+                self.fill(x, y, span_w, ch, th.cursor);
+                if (cell.ch == ' ' or cell.ch == 0) return;
+                if (cell.attrs.wide) {
+                    if (self.drawDynamicGlyph(cell.ch, true, x, y, span_w, ch, th.cursor_text)) return;
+                }
+                self.drawGlyph(cell.ch, x, y, th.cursor_text, cell.attrs.bold);
+            },
+            .underline => {
+                const h = @max(self.hairline() * 2, @round(ch * 0.14));
+                self.fill(x, y + ch - h, span_w, h, th.cursor);
+            },
+            .bar => {
+                const w = @max(self.hairline() * 2, @round(cw * 0.18));
+                self.fill(x, y, w, ch, th.cursor);
+            },
+        }
     }
 
     /// A slim bar on the right edge showing the scrollback position.
