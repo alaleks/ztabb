@@ -68,10 +68,15 @@ pub const App = struct {
     hosts: ssh.Config,
 
     theme_kind: theme.Kind,
+    active_theme: theme.Theme = theme.dark,
+    theme_overrides: config.ThemeOverrides = .{},
+    config_theme_kind: ?theme.Kind = null,
     highlight_enabled: bool = true,
     paste_guard_enabled: bool = true,
     default_cursor_style: term.CursorStyle = .block,
     default_cursor_blink: bool = false,
+    bindings: [config.MAX_BINDINGS]config.KeyBinding = undefined,
+    binding_count: usize = 0,
     config_hash: u64 = 0,
     config_checked_ms: u64 = 0,
     /// The transparent title strip: its height in window points as the
@@ -277,6 +282,7 @@ pub const App = struct {
             .theme_kind = theme.fromEnv(),
         };
         app.title_points = title_points;
+        app.rebuildTheme();
         if (config.load(io_backend.io())) |cfg| {
             app.applyConfig(cfg, false);
         }
@@ -310,7 +316,18 @@ pub const App = struct {
     }
 
     fn th(self: *const App) *const theme.Theme {
-        return theme.byKind(self.theme_kind);
+        return &self.active_theme;
+    }
+
+    fn rebuildTheme(self: *App) void {
+        const base = theme.byKind(self.theme_kind).*;
+        if (self.theme_overrides.any() and
+            (self.config_theme_kind == null or self.config_theme_kind.? == self.theme_kind))
+        {
+            self.active_theme = self.theme_overrides.apply(base);
+        } else {
+            self.active_theme = base;
+        }
     }
 
     /// Recomputes the pixel grid and the resulting character grid.
@@ -566,7 +583,7 @@ pub const App = struct {
         }
 
         if (self.search != null) {
-            if (shortcutFor(key, mods)) |action| {
+            if (shortcutForWithBindings(key, mods, self.bindings[0..self.binding_count])) |action| {
                 if (action == .find) {
                     self.text_gate.claim();
                     return;
@@ -576,7 +593,7 @@ pub const App = struct {
             return;
         }
 
-        if (shortcutFor(key, mods)) |action| {
+        if (shortcutForWithBindings(key, mods, self.bindings[0..self.binding_count])) |action| {
             // Auto-repeat is for typing, not for commands. Held a moment too
             // long, Cmd+C used to run twice -- and the second run reported on
             // a selection the first had already taken -- while Cmd+W would
@@ -696,6 +713,7 @@ pub const App = struct {
             .next_prompt => self.jumpPrompt(false),
             .toggle_theme => {
                 self.theme_kind = theme.toggle(self.theme_kind);
+                self.rebuildTheme();
                 self.showToast("theme: {s}", .{self.th().name});
             },
             .toggle_highlight => {
@@ -1697,11 +1715,16 @@ pub const App = struct {
 
     fn applyConfig(self: *App, cfg: config.Config, notify: bool) void {
         self.config_hash = cfg.hash;
+        self.config_theme_kind = cfg.theme_kind;
+        self.theme_overrides = cfg.colors;
         if (cfg.theme_kind) |tk| self.theme_kind = tk;
+        self.rebuildTheme();
         if (cfg.highlight) |hl| self.highlight_enabled = hl;
         self.paste_guard_enabled = cfg.paste_guard;
         if (cfg.cursor_style) |cs| self.default_cursor_style = cs;
         if (cfg.cursor_blink) |cb| self.default_cursor_blink = cb;
+        self.binding_count = cfg.binding_count;
+        @memcpy(self.bindings[0..cfg.binding_count], cfg.bindings[0..cfg.binding_count]);
         if (cfg.font_points) |pt| {
             if (pt != self.font_points) {
                 self.font_points = pt;
@@ -2144,6 +2167,96 @@ pub const Action = union(enum) {
 pub fn isAppMod(mods: u16) bool {
     if (mods & sdl.KMOD_GUI != 0) return true;
     return mods & sdl.KMOD_CTRL != 0 and mods & sdl.KMOD_SHIFT != 0;
+}
+
+fn bindKeyMatches(bind_key: config.BindKey, key: u32) bool {
+    return switch (bind_key) {
+        .none => false,
+        .char => |c| key == c,
+        .up => key == sdl.SDLK_UP,
+        .down => key == sdl.SDLK_DOWN,
+        .left => key == sdl.SDLK_LEFT,
+        .right => key == sdl.SDLK_RIGHT,
+        .pageup => key == sdl.SDLK_PAGEUP,
+        .pagedown => key == sdl.SDLK_PAGEDOWN,
+        .home => key == sdl.SDLK_HOME,
+        .end => key == sdl.SDLK_END,
+    };
+}
+
+fn actionFromBind(act: config.BindAction) Action {
+    return switch (act) {
+        .new_tab => .new_tab,
+        .close_pane => .close_pane,
+        .ssh_picker => .ssh_picker,
+        .command_palette => .command_palette,
+        .find => .find,
+        .paste => .paste,
+        .copy_line => .copy_line,
+        .prev_tab => .prev_tab,
+        .next_tab => .next_tab,
+        .split_right => .split_right,
+        .split_down => .split_down,
+        .focus_left => .focus_left,
+        .focus_right => .focus_right,
+        .focus_up => .focus_up,
+        .focus_down => .focus_down,
+        .prev_prompt => .prev_prompt,
+        .next_prompt => .next_prompt,
+        .zoom_in => .zoom_in,
+        .zoom_out => .zoom_out,
+        .zoom_reset => .zoom_reset,
+        .toggle_theme => .toggle_theme,
+        .toggle_highlight => .toggle_highlight,
+        .clear_scrollback => .clear_scrollback,
+        .reload_config => .reload_config,
+    };
+}
+
+fn bindActionOf(action: Action) ?config.BindAction {
+    return switch (action) {
+        .new_tab => .new_tab,
+        .close_tab, .close_pane => .close_pane,
+        .ssh_picker => .ssh_picker,
+        .command_palette => .command_palette,
+        .find => .find,
+        .paste => .paste,
+        .copy_line => .copy_line,
+        .prev_tab => .prev_tab,
+        .next_tab => .next_tab,
+        .split_right => .split_right,
+        .split_down => .split_down,
+        .focus_left => .focus_left,
+        .focus_right => .focus_right,
+        .focus_up => .focus_up,
+        .focus_down => .focus_down,
+        .prev_prompt => .prev_prompt,
+        .next_prompt => .next_prompt,
+        .zoom_in => .zoom_in,
+        .zoom_out => .zoom_out,
+        .zoom_reset => .zoom_reset,
+        .toggle_theme => .toggle_theme,
+        .toggle_highlight => .toggle_highlight,
+        .clear_scrollback => .clear_scrollback,
+        .reload_config => .reload_config,
+        .select_tab => null,
+    };
+}
+
+/// Resolves a key press against custom config bindings first, falling back to
+/// the built-in shortcuts when the action was not rebound or unbound.
+pub fn shortcutForWithBindings(key: u32, mods: u16, bindings: []const config.KeyBinding) ?Action {
+    if (!isAppMod(mods)) return null;
+    for (bindings) |b| {
+        if (bindKeyMatches(b.key, key)) return actionFromBind(b.action);
+    }
+    const def = shortcutFor(key, mods) orelse return null;
+    if (bindActionOf(def)) |def_bind| {
+        for (bindings) |b| {
+            if (b.action == def_bind) return null;
+        }
+    }
+    return def;
 }
 
 /// The application action a key press maps to, or null when the press belongs
@@ -2799,4 +2912,21 @@ test "encodeKeyKitty disambiguates Shift+Enter, Ctrl+I, Ctrl+M and Escape" {
     try testing.expectEqualStrings("\x1b[9;2u", encodeKeyKitty(sdl.SDLK_TAB, sdl.KMOD_LSHIFT, 1, &buf).?);
     // Plain typing without modifiers still defers to TEXT_INPUT under flag 1.
     try testing.expect(encodeKeyKitty(sdl.SDLK_A, 0, 1, &buf) == null);
+}
+
+test "custom key bindings override defaults and free previous keys" {
+    const cfg = config.parse(
+        \\bind.clear_scrollback = k
+        \\bind.find = g
+        \\bind.ssh_picker = none
+    );
+    const b = cfg.bindingSlice();
+    try testing.expectEqual(Action.clear_scrollback, shortcutForWithBindings(sdl.SDLK_K, sdl.KMOD_LGUI, b).?);
+    try testing.expectEqual(Action.find, shortcutForWithBindings(sdl.SDLK_G, sdl.KMOD_LGUI, b).?);
+    // Old default Cmd+F is freed once `find` is rebound to `g`.
+    try testing.expect(shortcutForWithBindings(sdl.SDLK_F, sdl.KMOD_LGUI, b) == null);
+    // Explicitly unbound Cmd+S no longer fires.
+    try testing.expect(shortcutForWithBindings(sdl.SDLK_S, sdl.KMOD_LGUI, b) == null);
+    // Unmentioned defaults keep working.
+    try testing.expectEqual(Action.new_tab, shortcutForWithBindings(sdl.SDLK_T, sdl.KMOD_LGUI, b).?);
 }

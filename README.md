@@ -138,9 +138,22 @@ reloaded automatically while running:
 theme = dark          # dark | light
 font_size = 14        # snapped to the nearest baked point size
 highlight = true      # command-line syntax highlighting
-cursor = block        # block | underline | bar
+cursor_style = block  # block | underline | bar
 cursor_blink = false  # true | false
 paste_guard = true    # confirm multiline paste outside bracketed paste
+
+# Optional custom theme colours (hex #RRGGBB; tab chrome auto-derives from bg/fg)
+bg = #1e1e2e
+fg = #cdd6f4
+cursor_color = #f5e0dc
+selection = #45475a
+ansi.1 = #f38ba8
+ansi.4 = #89b4fa
+
+# Optional key bindings (uses Cmd or Ctrl+Shift; `none` unbinds a default)
+bind.clear_scrollback = k
+bind.split_right = d
+bind.command_palette = p
 ```
 
 ## Build from source
@@ -199,7 +212,7 @@ cc -O2 -o /tmp/genfont tools/genfont.c -lm \
 
 - [x] Tabs, panes, SSH, themes, command colouring
 - [x] Selection, bracketed paste, re-wrap on resize
-- [ ] Custom themes and key bindings from a config file
+- [x] Custom themes and key bindings from a config file
 
 ## Licence
 
