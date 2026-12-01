@@ -129,6 +129,9 @@ pub const App = struct {
     picker_rows: [ssh.MAX_HOSTS]rnd.HostRow = undefined,
     picker_host_indices: [ssh.MAX_HOSTS]usize = undefined,
     search: ?SearchState = null,
+    /// Pending confirmation for a multiline paste outside bracketed-paste mode.
+    paste_confirm_until: u64 = 0,
+    paste_confirm_hash: u64 = 0,
     toast: ?Toast = null,
 
     const SearchState = struct {
@@ -769,13 +772,22 @@ pub const App = struct {
             // Held against the buffer rather than the viewport, so scrolling
             // moves the view across the selection instead of dragging it along.
             const abs = t.absRow(at.row);
-            self.selection = .{
-                .anchor_row = abs,
-                .anchor_col = at.col,
-                .head_row = abs,
-                .head_col = at.col,
-            };
-            self.dragging = true;
+            if (ev.clicks >= 3) {
+                self.selection = term.lineSelection(t, abs);
+                self.dragging = false;
+            } else if (ev.clicks == 2) {
+                self.selection = term.wordSelection(t, abs, at.col);
+                self.dragging = false;
+            } else {
+                self.selection = .{
+                    .anchor_row = abs,
+                    .anchor_col = at.col,
+                    .head_row = abs,
+                    .head_col = at.col,
+                    .rect = sdl.modState() & sdl.KMOD_ALT != 0,
+                };
+                self.dragging = true;
+            }
             self.drag_y = y;
             self.ui_dirty = true;
             self.traceMouse("selection started", y);
@@ -1327,6 +1339,18 @@ pub const App = struct {
         // markers: that is how a shell tells pasted text from typing, and why
         // pasting a command does not run it until Enter.
         const bracketed = tab.active().terminal.bracketed_paste;
+        if (needsPasteGuard(text, bracketed)) {
+            const now = sdl.ticks();
+            const hash = std.hash.Wyhash.hash(0, text);
+            if (now >= self.paste_confirm_until or self.paste_confirm_hash != hash) {
+                self.paste_confirm_until = now + 4000;
+                self.paste_confirm_hash = hash;
+                const lines = std.mem.count(u8, text, "\n") + 1;
+                self.showToast("multiline paste ({d} lines) \xe2\x80\x94 press paste again to send", .{lines});
+                return;
+            }
+        }
+        self.paste_confirm_until = 0;
 
         // Through `writeAll`, not `pty.write`: a paste large enough to fill the
         // pipe is exactly what `write` gives up on, and a paste that arrives
@@ -1922,6 +1946,11 @@ pub const TextGate = struct {
     }
 };
 
+pub fn needsPasteGuard(text: []const u8, bracketed: bool) bool {
+    if (bracketed) return false;
+    return std.mem.indexOfAny(u8, text, "\r\n") != null;
+}
+
 /// Something the key press asks ztabb itself to do, as opposed to bytes bound
 /// for the shell.
 pub const Action = union(enum) {
@@ -2510,4 +2539,11 @@ test "Shift is what reaches the selection while a program holds the mouse" {
     // The window's own chrome is never the program's, whatever it asked for.
     try testing.expect(!App.mouseGoesToProgram(chrome - 1, chrome, true, false));
     try testing.expect(!App.mouseGoesToProgram(0, chrome, true, false));
+}
+
+test "multiline paste guard triggers only outside bracketed paste mode" {
+    try testing.expect(needsPasteGuard("echo a\necho b", false));
+    try testing.expect(needsPasteGuard("echo a\r", false));
+    try testing.expect(!needsPasteGuard("single line", false));
+    try testing.expect(!needsPasteGuard("echo a\necho b", true));
 }

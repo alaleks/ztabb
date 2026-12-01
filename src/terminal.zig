@@ -122,8 +122,46 @@ pub const MAX_OSC = 512;
 pub const MAX_CWD = 512;
 pub const MAX_PROMPTS = 256;
 pub const MAX_SEARCH_QUERY = 128;
+pub const MAX_LINKS = 64;
+pub const MAX_LINK_URL = 256;
 /// Largest OSC 52 payload accepted, in base64 bytes: a few megabytes of text.
 pub const MAX_CLIPBOARD = 8 << 20;
+
+/// Fixed ring of OSC 8 hyperlink URLs, lazily allocated on first OSC 8 so
+/// tabs without hyperlinks pay zero memory and tabs with them never reallocate.
+pub const LinkPool = struct {
+    urls: [MAX_LINKS][MAX_LINK_URL]u8 = undefined,
+    lens: [MAX_LINKS]u16 = @splat(0),
+    count: u16 = 0,
+    next: u16 = 0,
+
+    fn intern(self: *LinkPool, url: []const u8) u16 {
+        if (url.len == 0 or url.len > MAX_LINK_URL) return 0;
+        for (0..self.count) |i| {
+            if (self.lens[i] == url.len and std.mem.eql(u8, self.urls[i][0..self.lens[i]], url)) {
+                return @intCast(i + 1);
+            }
+        }
+        const slot: u16 = if (self.count < MAX_LINKS) blk: {
+            const s = self.count;
+            self.count += 1;
+            break :blk s;
+        } else blk: {
+            const s = self.next;
+            self.next = @intCast((@as(usize, s) + 1) % MAX_LINKS);
+            break :blk s;
+        };
+        @memcpy(self.urls[slot][0..url.len], url);
+        self.lens[slot] = @intCast(url.len);
+        return slot + 1;
+    }
+
+    fn get(self: *const LinkPool, id: u16) ?[]const u8 {
+        if (id == 0 or id > self.count) return null;
+        const slot = id - 1;
+        return self.urls[slot][0..self.lens[slot]];
+    }
+};
 
 pub const SearchMatch = struct {
     abs_row: u32,
@@ -219,6 +257,10 @@ pub const Terminal = struct {
     prompt_len: usize = 0,
     /// Set by OSC 133;D (command finished); cleared by the tab manager.
     command_done: bool = false,
+    /// Active OSC 8 hyperlink id stamped onto newly printed cells (0 = none).
+    active_link: u16 = 0,
+    /// Lazily allocated OSC 8 URL ring buffer.
+    links: ?*LinkPool = null,
 
     /// True whenever the screen changed since the renderer last cleared it.
     dirty: bool = true,
@@ -306,6 +348,7 @@ pub const Terminal = struct {
     pub fn deinit(self: *Terminal) void {
         self.osc52_buf.deinit(self.gpa);
         if (self.clipboard) |c| self.gpa.free(c);
+        if (self.links) |lp| self.gpa.destroy(lp);
         if (self.alt) |a| self.gpa.free(a);
         self.gpa.free(self.alt_wrapped);
         self.gpa.free(self.sb_wrapped);
@@ -950,6 +993,7 @@ pub const Terminal = struct {
                 .bg = self.bg,
                 .attrs = attrs,
                 .extra = self.extra,
+                .link_id = self.active_link,
             };
             self.cells[self.idx(self.cursor_row, self.cursor_col + 1)] = .{
                 .ch = 0,
@@ -957,6 +1001,7 @@ pub const Terminal = struct {
                 .bg = self.bg,
                 .attrs = .{},
                 .extra = self.extra,
+                .link_id = self.active_link,
             };
             if (self.cursor_col + 2 >= self.cols) {
                 self.cursor_col = self.cols - 1;
@@ -977,6 +1022,7 @@ pub const Terminal = struct {
             .bg = self.bg,
             .attrs = attrs,
             .extra = self.extra,
+            .link_id = self.active_link,
         };
         if (self.cursor_col + 1 >= self.cols) {
             if (self.auto_wrap) self.wrap_pending = true;
@@ -1388,6 +1434,7 @@ pub const Terminal = struct {
         self.prompt_head = 0;
         self.prompt_len = 0;
         self.command_done = false;
+        self.active_link = 0;
         self.dirty = true;
     }
 
@@ -1458,6 +1505,11 @@ pub const Terminal = struct {
 
     pub fn cwdSlice(self: *const Terminal) []const u8 {
         return self.cwd[0..self.cwd_len];
+    }
+
+    pub fn linkUrl(self: *const Terminal, id: u16) ?[]const u8 {
+        const lp = self.links orelse return null;
+        return lp.get(id);
     }
 
     fn recordPrompt(self: *Terminal) void {
@@ -1781,6 +1833,7 @@ pub const Terminal = struct {
                     .bg = self.bg,
                     .attrs = attrs,
                     .extra = self.extra,
+                    .link_id = self.active_link,
                 };
             }
 
@@ -2371,6 +2424,10 @@ pub const Terminal = struct {
             self.parseOsc7(payload);
             return;
         }
+        if (std.mem.eql(u8, code, "8")) {
+            self.parseOsc8(payload);
+            return;
+        }
         if (std.mem.eql(u8, code, "133")) {
             if (payload.len == 0) return;
             switch (payload[0]) {
@@ -2410,6 +2467,30 @@ pub const Terminal = struct {
             i += 1;
         }
         self.cwd_len = out_len;
+    }
+
+    /// Parses `OSC 8;params;uri` hyperlinks into the lazily allocated ring pool.
+    fn parseOsc8(self: *Terminal, payload: []const u8) void {
+        const sep = std.mem.indexOfScalar(u8, payload, ';') orelse return;
+        const uri = payload[sep + 1 ..];
+        if (uri.len == 0) {
+            self.active_link = 0;
+            return;
+        }
+        // Only allow safe web/file/mail schemes.
+        const scheme_end = std.mem.indexOfScalar(u8, uri, ':') orelse return;
+        const scheme = uri[0..scheme_end];
+        const allowed = [_][]const u8{ "http", "https", "ftp", "file", "mailto" };
+        for (allowed) |a| {
+            if (std.ascii.eqlIgnoreCase(scheme, a)) break;
+        } else return;
+
+        if (self.links == null) {
+            const lp = self.gpa.create(LinkPool) catch return;
+            lp.* = .{};
+            self.links = lp;
+        }
+        self.active_link = self.links.?.intern(uri);
     }
 
     fn hexVal(ch: u8) ?u8 {
@@ -2538,6 +2619,8 @@ pub const Selection = struct {
     head_col: u32,
     /// Set once the pointer has moved; a click alone selects nothing.
     active: bool = false,
+    /// Rectangular (block) selection started with Alt+drag.
+    rect: bool = false,
 
     const Point = struct { row: u32, col: u32 };
 
@@ -2553,6 +2636,13 @@ pub const Selection = struct {
     /// is exclusive, so a drag that has not left its cell selects nothing.
     pub fn contains(self: Selection, row: u32, col: u32) bool {
         if (!self.active) return false;
+        if (self.rect) {
+            const r0 = @min(self.anchor_row, self.head_row);
+            const r1 = @max(self.anchor_row, self.head_row);
+            const c0 = @min(self.anchor_col, self.head_col);
+            const c1 = @max(self.anchor_col, self.head_col);
+            return row >= r0 and row <= r1 and col >= c0 and col < c1;
+        }
         const r = self.ordered();
         if (row < r.start.row or row > r.end.row) return false;
         if (row == r.start.row and col < r.start.col) return false;
@@ -2562,10 +2652,89 @@ pub const Selection = struct {
 
     pub fn isEmpty(self: Selection) bool {
         if (!self.active) return true;
+        if (self.rect) return self.anchor_col == self.head_col;
         const r = self.ordered();
         return r.start.row == r.end.row and r.start.col == r.end.col;
     }
 };
+
+fn isWordChar(cp: u21) bool {
+    if (cp >= 128) return true;
+    const b: u8 = @intCast(cp);
+    return std.ascii.isAlphanumeric(b) or switch (b) {
+        '_', '-', '.', '~', '/', ':', '@', '#', '%' => true,
+        else => false,
+    };
+}
+
+/// Selects the word (or whitespace run) under `(abs_row, col)` on double-click.
+pub fn wordSelection(t: *const Terminal, abs_row: u32, col: u32) Selection {
+    if (abs_row >= t.absRows() or t.cols == 0) {
+        return .{ .anchor_row = abs_row, .anchor_col = 0, .head_row = abs_row, .head_col = 0 };
+    }
+    const cells = t.srcRow(abs_row);
+    var c = @min(col, t.cols - 1);
+    if (cells[c].ch == 0 and c > 0) c -= 1;
+    const ch = cells[c].ch;
+    const cls: u2 = if (ch == ' ' or ch == 0) 0 else if (isWordChar(ch)) 1 else 2;
+
+    var start = c;
+    while (start > 0) {
+        const prev = cells[start - 1].ch;
+        if (prev == 0) {
+            if (start >= 2) {
+                const lead = cells[start - 2].ch;
+                const pcls: u2 = if (lead == ' ' or lead == 0) 0 else if (isWordChar(lead)) 1 else 2;
+                if (pcls != cls) break;
+                start -= 2;
+                continue;
+            }
+            break;
+        }
+        const pcls: u2 = if (prev == ' ') 0 else if (isWordChar(prev)) 1 else 2;
+        if (pcls != cls) break;
+        start -= 1;
+    }
+
+    var end = c + 1;
+    if (end < t.cols and cells[end].ch == 0) end += 1;
+    while (end < t.cols) {
+        const cur = cells[end].ch;
+        if (cur == 0) {
+            end += 1;
+            continue;
+        }
+        const ccls: u2 = if (cur == ' ') 0 else if (isWordChar(cur)) 1 else 2;
+        if (ccls != cls) break;
+        end += 1;
+        if (end < t.cols and cells[end].ch == 0) end += 1;
+    }
+    return .{
+        .anchor_row = abs_row,
+        .anchor_col = start,
+        .head_row = abs_row,
+        .head_col = end,
+        .active = true,
+    };
+}
+
+/// Selects the entire logical line (following soft wraps) on triple-click.
+pub fn lineSelection(t: *const Terminal, abs_row: u32) Selection {
+    if (t.absRows() == 0 or t.cols == 0) {
+        return .{ .anchor_row = 0, .anchor_col = 0, .head_row = 0, .head_col = 0 };
+    }
+    var start = @min(abs_row, t.absRows() - 1);
+    while (start > 0 and t.srcWrapped(start - 1)) start -= 1;
+    var end = @min(abs_row, t.absRows() - 1);
+    while (end + 1 < t.absRows() and t.srcWrapped(end)) end += 1;
+    return .{
+        .anchor_row = start,
+        .anchor_col = 0,
+        .head_row = end,
+        .head_col = t.cols,
+        .active = true,
+    };
+}
 
 /// Writes the selected text into `buf`, as UTF-8.
 ///
@@ -2573,9 +2742,36 @@ pub const Selection = struct {
 /// terminal pads its rows with spaces and pasting them back is never wanted.
 pub fn selectedText(t: *const Terminal, sel: Selection, buf: []u8) []const u8 {
     if (sel.isEmpty()) return buf[0..0];
-    const r = sel.ordered();
     var n: usize = 0;
 
+    if (sel.rect) {
+        const r0 = @min(sel.anchor_row, sel.head_row);
+        const r1 = @max(sel.anchor_row, sel.head_row);
+        const c0 = @min(sel.anchor_col, sel.head_col);
+        const c1 = @min(@max(sel.anchor_col, sel.head_col), t.cols);
+        var row = r0;
+        while (row <= r1 and row < t.absRows()) : (row += 1) {
+            const cells = t.srcRow(row);
+            const line_start = n;
+            var col = c0;
+            while (col < c1) : (col += 1) {
+                const cp = cells[col].ch;
+                if (cp == 0) continue;
+                const len = std.unicode.utf8CodepointSequenceLength(cp) catch 1;
+                if (n + len > buf.len) return buf[0..n];
+                n += std.unicode.utf8Encode(cp, buf[n..]) catch break;
+            }
+            while (n > line_start and buf[n - 1] == ' ') n -= 1;
+            if (row != r1) {
+                if (n == buf.len) return buf[0..n];
+                buf[n] = '\n';
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    const r = sel.ordered();
     var row = r.start.row;
     while (row <= r.end.row and row < t.absRows()) : (row += 1) {
         const cells = t.srcRow(row);
@@ -2609,12 +2805,18 @@ pub fn selectedText(t: *const Terminal, sel: Selection, buf: []u8) []const u8 {
 
 /// The URL under absolute row `row`, column `col`, if the cell is part of one.
 ///
-/// Followed across wraps, so a link folded at the edge opens whole -- also
-/// when the program folded it itself with a real newline, as Claude Code and
-/// other full-screen programs do, which leaves no soft-wrap flag behind.
-/// `buf` holds the line one byte per cell; a line longer than it is cut.
+/// Prefers explicit OSC 8 hyperlinks, then falls back to plain-text URLs
+/// followed across wraps.
 pub fn urlAt(t: *const Terminal, row: u32, col: u32, buf: []u8) ?[]const u8 {
     if (row >= t.absRows() or col >= t.cols) return null;
+    const clicked = t.srcRow(row)[col];
+    if (clicked.link_id != 0) {
+        if (t.linkUrl(clicked.link_id)) |uri| {
+            const copy_len = @min(uri.len, buf.len);
+            @memcpy(buf[0..copy_len], uri[0..copy_len]);
+            return buf[0..copy_len];
+        }
+    }
     var start = row;
     while (start > 0 and joinsNext(t, start - 1)) start -= 1;
     var end = row + 1;
@@ -4601,4 +4803,49 @@ test "zero-alloc scrollback search finds case-insensitive matches and scrolls to
     const missing = t.searchQuery("nomatch", null);
     try testing.expectEqual(@as(u32, 0), missing.total);
     try testing.expect(missing.current == null);
+}
+
+test "smart selection covers double-click word, triple-click wrapped line and rectangular blocks" {
+    var t = try testTerm(12, 4);
+    defer t.deinit();
+    t.write("src/app.zig ok\r\n123456\r\nabcdef");
+
+    var buf: [64]u8 = undefined;
+    // Double-click inside `src/app.zig` selects the whole path token.
+    const word = wordSelection(&t, 0, 5);
+    try testing.expectEqualStrings("src/app.zig", selectedText(&t, word, &buf));
+
+    // Triple-click on row 0 spans across its soft wrap to row 1 (`src/app.zig ok`).
+    const line = lineSelection(&t, 0);
+    try testing.expectEqualStrings("src/app.zig ok", selectedText(&t, line, &buf));
+
+    // Rectangular Alt+drag selection extracts columns 1..4 across rows 2..3.
+    const rect = Selection{
+        .anchor_row = 2,
+        .anchor_col = 1,
+        .head_row = 3,
+        .head_col = 4,
+        .active = true,
+        .rect = true,
+    };
+    try testing.expectEqualStrings("234\nbcd", selectedText(&t, rect, &buf));
+}
+
+test "OSC 8 hyperlinks attach URLs without growing Cell and resolve via urlAt" {
+    var t = try testTerm(24, 2);
+    defer t.deinit();
+    t.write("see \x1b]8;;https://ziglang.org/docs\x07Zig docs\x1b]8;;\x07 now");
+
+    try testing.expectEqual(@as(u16, 0), t.cellAt(0, 0).link_id);
+    try testing.expect(t.cellAt(0, 4).link_id != 0);
+    try testing.expectEqual(@as(u16, 0), t.cellAt(0, 13).link_id);
+
+    var buf: [256]u8 = undefined;
+    const url = urlAt(&t, 0, 5, &buf) orelse return error.TestExpectedEqual;
+    try testing.expectEqualStrings("https://ziglang.org/docs", url);
+    try testing.expect(urlAt(&t, 0, 1, &buf) == null);
+
+    // Unsafe schemes are rejected.
+    t.write("\r\n\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07");
+    try testing.expectEqual(@as(u16, 0), t.cellAt(1, 0).link_id);
 }

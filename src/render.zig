@@ -787,7 +787,7 @@ pub const Renderer = struct {
             var col: u32 = 0;
             while (col < t.cols) {
                 const cell = cells[col];
-                if (cell.attrs.underline or cell.attrs.strike or isProceduralGlyph(cell.ch)) {
+                if (cell.attrs.underline or cell.attrs.strike or cell.link_id != 0 or isProceduralGlyph(cell.ch)) {
                     has_decorations = true;
                 }
                 if (cell.ch == ' ' or cell.ch == 0 or isProceduralGlyph(cell.ch)) {
@@ -1097,23 +1097,43 @@ pub const Renderer = struct {
         var col: u32 = 0;
         while (col < cells.len) {
             const cell = cells[col];
-            if (!cell.attrs.underline) {
+            const is_link_ul = !cell.attrs.underline and cell.link_id != 0;
+            if (!cell.attrs.underline and !is_link_ul) {
                 col += 1;
                 continue;
             }
-            const style: term.UnderlineStyle = if (cell.extra.underline_style == .none) .single else cell.extra.underline_style;
+            const style: term.UnderlineStyle = if (is_link_ul)
+                .dotted
+            else if (cell.extra.underline_style == .none)
+                .single
+            else
+                cell.extra.underline_style;
             const fg = resolveCellFg(cell, col, row, th, hl);
-            const color = paneFg(t.resolveUnderlineColor(cell, th, fg), th, focused);
+            const raw_color = if (is_link_ul)
+                term.Terminal.blend(fg, th.bg, 0.35)
+            else
+                t.resolveUnderlineColor(cell, th, fg);
+            const color = paneFg(raw_color, th, focused);
             const start = col;
             var span: u32 = if (cell.attrs.wide and col + 1 < cells.len) 2 else 1;
             col += span;
             while (col < cells.len) {
                 const next = cells[col];
-                if (!next.attrs.underline) break;
-                const next_style: term.UnderlineStyle = if (next.extra.underline_style == .none) .single else next.extra.underline_style;
+                const next_link_ul = !next.attrs.underline and next.link_id != 0;
+                if (!next.attrs.underline and !next_link_ul) break;
+                const next_style: term.UnderlineStyle = if (next_link_ul)
+                    .dotted
+                else if (next.extra.underline_style == .none)
+                    .single
+                else
+                    next.extra.underline_style;
                 if (next_style != style) break;
                 const next_fg = resolveCellFg(next, col, row, th, hl);
-                if (paneFg(t.resolveUnderlineColor(next, th, next_fg), th, focused) != color) break;
+                const next_raw = if (next_link_ul)
+                    term.Terminal.blend(next_fg, th.bg, 0.35)
+                else
+                    t.resolveUnderlineColor(next, th, next_fg);
+                if (paneFg(next_raw, th, focused) != color) break;
                 const step: u32 = if (next.attrs.wide and col + 1 < cells.len) 2 else 1;
                 span += step;
                 col += step;
