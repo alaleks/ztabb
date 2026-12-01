@@ -128,7 +128,19 @@ pub const App = struct {
     picker: ?Picker = null,
     picker_rows: [ssh.MAX_HOSTS]rnd.HostRow = undefined,
     picker_host_indices: [ssh.MAX_HOSTS]usize = undefined,
+    search: ?SearchState = null,
     toast: ?Toast = null,
+
+    const SearchState = struct {
+        query: [term.MAX_SEARCH_QUERY]u8 = undefined,
+        query_len: usize = 0,
+        wanted_idx: ?u32 = null,
+        summary: term.SearchSummary = .{},
+
+        fn queryText(self: *const SearchState) []const u8 {
+            return self.query[0..self.query_len];
+        }
+    };
 
     /// The host list is bounded, so it lives in the app rather than being
     /// allocated and freed every time the picker opens.
@@ -512,6 +524,17 @@ pub const App = struct {
             return;
         }
 
+        if (self.search != null) {
+            if (shortcutFor(key, mods)) |action| {
+                if (action == .find) {
+                    self.text_gate.claim();
+                    return;
+                }
+            }
+            self.searchKey(key, mods);
+            return;
+        }
+
         if (shortcutFor(key, mods)) |action| {
             // Auto-repeat is for typing, not for commands. Held a moment too
             // long, Cmd+C used to run twice -- and the second run reported on
@@ -589,6 +612,7 @@ pub const App = struct {
             .new_tab => self.newShellTab(),
             .close_tab => self.closeActiveTab(),
             .ssh_picker => self.openPicker(),
+            .find => self.openSearch(),
             .paste => self.paste(),
             .copy_line => self.copy(),
             .prev_tab => {
@@ -644,6 +668,10 @@ pub const App = struct {
         const text = ev.text orelse return;
         if (self.picker != null) {
             self.pickerText(std.mem.span(text));
+            return;
+        }
+        if (self.search != null) {
+            self.searchText(std.mem.span(text));
             return;
         }
         const tab = self.tabs.active() orelse return;
@@ -1542,6 +1570,85 @@ pub const App = struct {
         self.ui_dirty = true;
     }
 
+    // -- scrollback search -------------------------------------------------
+
+    fn openSearch(self: *App) void {
+        self.picker = null;
+        if (self.search == null) {
+            self.search = .{};
+        }
+        self.refreshSearch(false);
+        self.ui_dirty = true;
+    }
+
+    fn closeSearch(self: *App) void {
+        self.search = null;
+        self.ui_dirty = true;
+    }
+
+    fn refreshSearch(self: *App, jump: bool) void {
+        const s = &(self.search orelse return);
+        const tab = self.tabs.active() orelse {
+            s.summary = .{};
+            return;
+        };
+        const t = &tab.active().terminal;
+        s.summary = t.searchQuery(s.queryText(), s.wanted_idx);
+        if (s.summary.total == 0) {
+            s.wanted_idx = null;
+        } else {
+            s.wanted_idx = s.summary.current_idx;
+            if (jump) {
+                if (s.summary.current) |cur| t.scrollToAbsRow(cur.abs_row);
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn stepSearch(self: *App, forward: bool) void {
+        const s = &(self.search orelse return);
+        if (s.summary.total == 0) {
+            self.refreshSearch(true);
+            return;
+        }
+        const total = s.summary.total;
+        const cur = s.summary.current_idx;
+        s.wanted_idx = if (forward)
+            (cur + 1) % total
+        else
+            (cur + total - 1) % total;
+        self.refreshSearch(true);
+    }
+
+    fn searchKey(self: *App, key: u32, mods: u16) void {
+        const s = &(self.search orelse return);
+        var claimed = true;
+        switch (key) {
+            sdl.SDLK_ESCAPE => self.closeSearch(),
+            sdl.SDLK_BACKSPACE => {
+                if (s.query_len > 0) {
+                    s.query_len = previousUtf8Start(s.query[0..s.query_len]);
+                    s.wanted_idx = null;
+                    self.refreshSearch(true);
+                }
+            },
+            sdl.SDLK_RETURN => self.stepSearch(mods & sdl.KMOD_SHIFT == 0),
+            sdl.SDLK_DOWN => self.stepSearch(true),
+            sdl.SDLK_UP => self.stepSearch(false),
+            else => claimed = false,
+        }
+        if (claimed) self.text_gate.claim();
+    }
+
+    fn searchText(self: *App, text: []const u8) void {
+        const s = &(self.search orelse return);
+        if (text.len == 0 or text.len > s.query.len - s.query_len) return;
+        @memcpy(s.query[s.query_len..][0..text.len], text);
+        s.query_len += text.len;
+        s.wanted_idx = null;
+        self.refreshSearch(true);
+    }
+
     // -- toast -------------------------------------------------------------
 
     fn showToast(self: *App, comptime fmt: []const u8, args: anytype) void {
@@ -1636,6 +1743,8 @@ pub const App = struct {
                     .{
                         .focused = focused,
                         .cursor_phase_on = if (focused and p.terminal.cursor_blink) self.cursor_blink_on else true,
+                        .search_query = if (focused and self.search != null) self.search.?.queryText() else "",
+                        .search_current = if (focused and self.search != null) self.search.?.summary.current else null,
                     },
                 );
                 p.terminal.dirty = false;
@@ -1658,6 +1767,9 @@ pub const App = struct {
         if (self.menu) |m| {
             const on = self.menuEnabled();
             self.renderer.drawMenu(self.menuBox(m), menu_labels[m.start()..m.end()], on[m.start()..m.end()], m.hovered, th_);
+        }
+        if (self.search) |s| {
+            self.renderer.drawSearchBar(s.queryText(), s.summary, th_, width, self.chromeH());
         }
         if (self.toast) |t| {
             self.renderer.drawToast(t.buf[0..t.len], th_, width, self.chromeH());
@@ -1816,6 +1928,7 @@ pub const Action = union(enum) {
     new_tab,
     close_tab,
     ssh_picker,
+    find,
     paste,
     copy_line,
     prev_tab,
@@ -1862,6 +1975,7 @@ pub fn shortcutFor(key: u32, mods: u16) ?Action {
         // the same key for both, as terminals with panes generally do.
         sdl.SDLK_W => .close_pane,
         sdl.SDLK_S => .ssh_picker,
+        sdl.SDLK_F => .find,
         sdl.SDLK_V => .paste,
         sdl.SDLK_C => .copy_line,
         sdl.SDLK_D => .split_right,

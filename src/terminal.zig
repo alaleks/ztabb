@@ -121,8 +121,21 @@ pub const MAX_TITLE = 128;
 pub const MAX_OSC = 512;
 pub const MAX_CWD = 512;
 pub const MAX_PROMPTS = 256;
+pub const MAX_SEARCH_QUERY = 128;
 /// Largest OSC 52 payload accepted, in base64 bytes: a few megabytes of text.
 pub const MAX_CLIPBOARD = 8 << 20;
+
+pub const SearchMatch = struct {
+    abs_row: u32,
+    start_col: u32,
+    end_col: u32, // exclusive
+};
+
+pub const SearchSummary = struct {
+    total: u32 = 0,
+    current_idx: u32 = 0,
+    current: ?SearchMatch = null,
+};
 
 pub const Terminal = struct {
     gpa: std.mem.Allocator,
@@ -1506,6 +1519,123 @@ pub const Terminal = struct {
         self.view_offset = new_off;
         self.dirty = true;
         return true;
+    }
+
+    // -- zero-alloc scrollback search --------------------------------------
+
+    fn foldAscii(cp: u21) u21 {
+        return if (cp >= 'A' and cp <= 'Z') cp + ('a' - 'A') else cp;
+    }
+
+    /// Decodes a UTF-8 search query into case-folded codepoints on the stack.
+    pub fn decodeSearchNeedle(query: []const u8, out: *[MAX_SEARCH_QUERY]u21) []const u21 {
+        if (query.len == 0) return out[0..0];
+        var view = std.unicode.Utf8View.init(query) catch return out[0..0];
+        var it = view.iterator();
+        var n: usize = 0;
+        while (it.nextCodepoint()) |cp| {
+            if (n >= out.len) break;
+            out[n] = foldAscii(cp);
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// Returns the cells for an absolute row (`0..sb_len + rows`).
+    pub fn absRowCells(self: *const Terminal, abs_row: u32) ?[]const Cell {
+        if (abs_row < self.sb_len) {
+            return self.scrollbackRow(self.sb_len - abs_row);
+        }
+        const live = abs_row - self.sb_len;
+        if (live >= self.rows) return null;
+        return self.cells[self.idx(live, 0)..][0..self.cols];
+    }
+
+    /// Finds the next case-insensitive occurrence of `needle` in `cells` at or
+    /// after `from_col`, skipping wide-char continuation spacers.
+    pub fn findRowMatch(
+        cells: []const Cell,
+        needle: []const u21,
+        from_col: u32,
+    ) ?struct { start: u32, end: u32 } {
+        if (needle.len == 0 or from_col >= cells.len) return null;
+        var col: u32 = from_col;
+        while (col < cells.len) : (col += 1) {
+            if (cells[col].ch == 0) continue;
+            if (foldAscii(cells[col].ch) != needle[0]) continue;
+            var cur = col;
+            var matched: usize = 0;
+            while (matched < needle.len and cur < cells.len) {
+                if (cells[cur].ch == 0) {
+                    cur += 1;
+                    continue;
+                }
+                if (foldAscii(cells[cur].ch) != needle[matched]) break;
+                matched += 1;
+                cur += 1;
+                if (cur < cells.len and cells[cur].ch == 0) cur += 1;
+            }
+            if (matched == needle.len) return .{ .start = col, .end = cur };
+        }
+        return null;
+    }
+
+    /// Streams across scrollback + screen with zero allocations, returning total
+    /// matches and the match at `wanted_idx` (or the newest match when null).
+    pub fn searchQuery(self: *const Terminal, query: []const u8, wanted_idx: ?u32) SearchSummary {
+        var needle_buf: [MAX_SEARCH_QUERY]u21 = undefined;
+        const needle = decodeSearchNeedle(query, &needle_buf);
+        if (needle.len == 0) return .{};
+
+        const total_rows = self.sb_len + self.rows;
+        var total: u32 = 0;
+        var picked: ?SearchMatch = null;
+        var last_match: ?SearchMatch = null;
+
+        var abs_row: u32 = 0;
+        while (abs_row < total_rows) : (abs_row += 1) {
+            const cells = self.absRowCells(abs_row) orelse continue;
+            var col: u32 = 0;
+            while (findRowMatch(cells, needle, col)) |m| {
+                const hit = SearchMatch{
+                    .abs_row = abs_row,
+                    .start_col = m.start,
+                    .end_col = m.end,
+                };
+                if (wanted_idx) |want| {
+                    if (total == want) picked = hit;
+                }
+                last_match = hit;
+                total += 1;
+                col = m.end;
+            }
+        }
+
+        if (total == 0) return .{};
+        if (wanted_idx) |want| {
+            if (picked) |hit| {
+                return .{ .total = total, .current_idx = want, .current = hit };
+            }
+        }
+        return .{ .total = total, .current_idx = total - 1, .current = last_match };
+    }
+
+    /// Brings `abs_row` into view (centred when off-screen) without moving the
+    /// viewport if the row is already visible.
+    pub fn scrollToAbsRow(self: *Terminal, abs_row: u32) void {
+        if (self.alt != null) return;
+        const top = self.sb_len -| self.view_offset;
+        const bot = top + self.rows;
+        if (abs_row >= top and abs_row < bot) return;
+        const desired_top = abs_row -| (self.rows / 2);
+        const new_off: u32 = if (desired_top >= self.sb_len)
+            0
+        else
+            @min(self.sb_len - desired_top, self.sb_len);
+        if (new_off != self.view_offset) {
+            self.view_offset = new_off;
+            self.dirty = true;
+        }
     }
 
     // -- colour resolution -------------------------------------------------
@@ -4447,4 +4577,28 @@ test "OSC 133 marks prompt rows for prev/next navigation and command completion"
 
     try testing.expect(t.jumpNextPrompt());
     try testing.expectEqual(@as(u32, 0), t.view_offset);
+}
+
+test "zero-alloc scrollback search finds case-insensitive matches and scrolls to them" {
+    var t = try testTerm(20, 3);
+    defer t.deinit();
+    t.write("Error: first\r\nok line\r\nwarning\r\nerror: second\r\nERROR: third");
+
+    const newest = t.searchQuery("error", null);
+    try testing.expectEqual(@as(u32, 3), newest.total);
+    try testing.expectEqual(@as(u32, 2), newest.current_idx);
+    try testing.expect(newest.current != null);
+
+    const first = t.searchQuery("error", 0);
+    try testing.expectEqual(@as(u32, 0), first.current_idx);
+    try testing.expectEqual(@as(u32, 0), first.current.?.abs_row);
+    try testing.expectEqual(@as(u32, 0), first.current.?.start_col);
+    try testing.expectEqual(@as(u32, 5), first.current.?.end_col);
+
+    t.scrollToAbsRow(first.current.?.abs_row);
+    try testing.expect(t.view_offset > 0);
+
+    const missing = t.searchQuery("nomatch", null);
+    try testing.expectEqual(@as(u32, 0), missing.total);
+    try testing.expect(missing.current == null);
 }

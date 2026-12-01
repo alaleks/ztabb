@@ -663,10 +663,12 @@ pub const Renderer = struct {
     // -- terminal grid -----------------------------------------------------
 
     /// Per-pane display options passed by the caller so focused vs unfocused
-    /// splits and blinking cursors render without allocating.
+    /// splits, blinking cursors and search highlights render without allocating.
     pub const PaneView = struct {
         focused: bool = true,
         cursor_phase_on: bool = true,
+        search_query: []const u8 = "",
+        search_current: ?term.SearchMatch = null,
     };
 
     /// Draws one terminal screen below the tab bar.
@@ -708,6 +710,14 @@ pub const Renderer = struct {
         const left = self.padX() + @as(f32, @floatFromInt(rect.x)) * cw;
         const origin = top + self.padY() + @as(f32, @floatFromInt(rect.y)) * ch;
 
+        var needle_buf: [term.MAX_SEARCH_QUERY]u21 = undefined;
+        const needle = if (view.search_query.len > 0)
+            term.Terminal.decodeSearchNeedle(view.search_query, &needle_buf)
+        else
+            needle_buf[0..0];
+        const match_bg = theme.mix(th.bg, th.ansi[3], 0.35);
+        const active_match_bg = theme.mix(th.bg, th.ansi[3], 0.72);
+
         // Pass 1: backgrounds across the whole pane, merging horizontal runs
         // of one colour into a single fill call.
         for (0..t.rows) |ri| {
@@ -741,6 +751,24 @@ pub const Renderer = struct {
                 }
                 run_start = c;
                 run_color = color;
+            }
+
+            if (needle.len > 0) {
+                var col: u32 = 0;
+                while (term.Terminal.findRowMatch(cells, needle, col)) |m| {
+                    const is_cur = if (view.search_current) |cur|
+                        cur.abs_row == abs_row and cur.start_col == m.start
+                    else
+                        false;
+                    self.fill(
+                        left + @as(f32, @floatFromInt(m.start)) * cw,
+                        y,
+                        @as(f32, @floatFromInt(m.end - m.start)) * cw,
+                        ch,
+                        if (is_cur) active_match_bg else match_bg,
+                    );
+                    col = m.end;
+                }
             }
         }
 
@@ -1821,6 +1849,59 @@ pub const Renderer = struct {
         self.fill(t.x() - edge, t.y() - edge, t.w() + edge * 2, t.h() + edge * 2, th.tab_border);
         self.fill(t.x(), t.y(), t.w(), t.h(), th.tab_bar_bg);
         _ = self.drawUiText(text, t.textX(), self.uiTextY(t.y(), t.h()), th.fg);
+    }
+
+    /// Floating incremental search bar anchored top-right below the tab bar.
+    pub fn drawSearchBar(
+        self: *Renderer,
+        query: []const u8,
+        summary: term.SearchSummary,
+        th: *const theme.Theme,
+        width: f32,
+        top: f32,
+    ) void {
+        const cw: f32 = @floatFromInt(self.cellW());
+        const ch: f32 = @floatFromInt(self.cellH());
+        const ucw = self.uiCellW();
+        const edge = self.hairline();
+        const box_w = @min(width - cw * 2, @max(cw * 28, ucw * 36));
+        const box_h = @round(ch * 1.6);
+        const x = @max(cw, width - box_w - cw);
+        const y = top + @round(ch * 0.4);
+
+        self.fill(x - edge, y - edge, box_w + edge * 2, box_h + edge * 2, th.tab_border);
+        self.fill(x, y, box_w, box_h, th.tab_bar_bg);
+        self.fill(x, y, @max(2.0, edge * 2), box_h, th.ansi[4]);
+
+        var count_buf: [24]u8 = undefined;
+        const count_str = if (query.len == 0)
+            "Esc"
+        else if (summary.total == 0)
+            "0/0"
+        else
+            std.mem.print(&count_buf, "{d}/{d}", .{ summary.current_idx + 1, summary.total }) catch "";
+        const count_w = @as(f32, @floatFromInt(count_str.len)) * ucw;
+        const count_x = x + box_w - cw * 0.7 - count_w;
+        const text_y = self.uiTextY(y, box_h);
+
+        const label_x = x + cw * 0.7;
+        const query_x = label_x + self.drawUiText("Find  ", label_x, text_y, th.tab_inactive_fg);
+        const max_q_cols: usize = @intFromFloat(@max(1, (count_x - query_x - cw) / ucw));
+        var q_buf: [term.MAX_SEARCH_QUERY + 2]u8 = undefined;
+        const q_display = if (query.len == 0)
+            "type to search\u{2026}"
+        else blk: {
+            const shown = if (query.len > max_q_cols) query[query.len - max_q_cols ..] else query;
+            break :blk std.mem.print(&q_buf, "{s}_", .{shown}) catch shown;
+        };
+        _ = self.drawUiText(
+            q_display,
+            query_x,
+            text_y,
+            if (query.len == 0) th.tab_inactive_fg else th.fg,
+        );
+        const count_color = if (query.len > 0 and summary.total == 0) th.ansi[1] else th.tab_inactive_fg;
+        _ = self.drawUiText(count_str, count_x, text_y, count_color);
     }
 };
 
