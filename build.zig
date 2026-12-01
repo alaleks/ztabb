@@ -83,6 +83,11 @@ pub fn build(b: *std.Build) void {
     const term_mod = mod(b, "src/terminal.zig", target, optimize);
     term_mod.addImport("theme", theme_mod);
 
+    const config_mod = mod(b, "src/config.zig", target, optimize);
+    config_mod.addImport("theme", theme_mod);
+    config_mod.addImport("term", term_mod);
+    config_mod.addImport("font", font_mod);
+
     const highlight_mod = mod(b, "src/highlight.zig", target, optimize);
     highlight_mod.addImport("theme", theme_mod);
 
@@ -114,6 +119,7 @@ pub fn build(b: *std.Build) void {
     app_mod.addImport("appicon", appicon_mod);
     app_mod.addImport("macos", macos_mod);
     app_mod.addImport("font", font_mod);
+    app_mod.addImport("config", config_mod);
 
     const main_mod = mod(b, "src/main.zig", target, optimize);
     main_mod.addImport("app", app_mod);
@@ -197,7 +203,7 @@ pub fn build(b: *std.Build) void {
     const core_suites = [_][]const u8{
         "theme",    "font",      "icons",     "appicon",              "png",
         "terminal", "highlight", "ssh",       "pty",                  "tabs",
-        "macos",    "panes",     "pty-posix", "windows-command-line",
+        "macos",    "panes",     "pty-posix", "windows-command-line", "config",
     };
 
     // `src/pty_posix.zig` cannot be built on Windows: it reaches for `environ`
@@ -217,6 +223,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "panes", .module = panes_mod },
         .{ .name = "macos", .module = macos_mod },
         .{ .name = "terminal", .module = term_mod },
+        .{ .name = "config", .module = config_mod },
         .{ .name = "highlight", .module = highlight_mod },
         .{ .name = "ssh", .module = ssh_mod },
         .{ .name = "pty", .module = pty_mod },

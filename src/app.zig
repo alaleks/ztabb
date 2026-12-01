@@ -11,6 +11,7 @@ const panes = @import("panes");
 const appicon = @import("appicon");
 const macos = @import("macos");
 const font = @import("font");
+const config = @import("config");
 
 const log = std.log.scoped(.ztabb);
 
@@ -68,6 +69,11 @@ pub const App = struct {
 
     theme_kind: theme.Kind,
     highlight_enabled: bool = true,
+    paste_guard_enabled: bool = true,
+    default_cursor_style: term.CursorStyle = .block,
+    default_cursor_blink: bool = false,
+    config_hash: u64 = 0,
+    config_checked_ms: u64 = 0,
     /// The transparent title strip: its height in window points as the
     /// platform reports it, and in backbuffer pixels for drawing.
     title_points: f32 = 0,
@@ -145,9 +151,12 @@ pub const App = struct {
         }
     };
 
-    /// The host list is bounded, so it lives in the app rather than being
-    /// allocated and freed every time the picker opens.
+    /// The host list (or command palette) is bounded, so it lives in the app
+    /// rather than being allocated and freed every time the modal opens.
+    const PickerMode = enum { ssh, palette };
+
     const Picker = struct {
+        mode: PickerMode = .ssh,
         selected: usize = 0,
         count: usize = 0,
         query: [64]u8 = undefined,
@@ -156,6 +165,30 @@ pub const App = struct {
         fn queryText(self: *const Picker) []const u8 {
             return self.query[0..self.query_len];
         }
+    };
+
+    const PaletteEntry = struct {
+        name: []const u8,
+        shortcut: []const u8,
+        action: Action,
+    };
+
+    const palette_entries = [_]PaletteEntry{
+        .{ .name = "New tab", .shortcut = "Cmd+T", .action = .new_tab },
+        .{ .name = "Split right", .shortcut = "Cmd+D", .action = .split_right },
+        .{ .name = "Split down", .shortcut = "Cmd+E", .action = .split_down },
+        .{ .name = "Close pane", .shortcut = "Cmd+W", .action = .close_pane },
+        .{ .name = "Find in scrollback", .shortcut = "Cmd+F", .action = .find },
+        .{ .name = "SSH connections", .shortcut = "Cmd+S", .action = .ssh_picker },
+        .{ .name = "Toggle light / dark theme", .shortcut = "Cmd+Y", .action = .toggle_theme },
+        .{ .name = "Toggle command highlighting", .shortcut = "Cmd+L", .action = .toggle_highlight },
+        .{ .name = "Zoom in", .shortcut = "Cmd+=", .action = .zoom_in },
+        .{ .name = "Zoom out", .shortcut = "Cmd+-", .action = .zoom_out },
+        .{ .name = "Reset zoom", .shortcut = "Cmd+0", .action = .zoom_reset },
+        .{ .name = "Previous prompt (OSC 133)", .shortcut = "Cmd+PgUp", .action = .prev_prompt },
+        .{ .name = "Next prompt (OSC 133)", .shortcut = "Cmd+PgDn", .action = .next_prompt },
+        .{ .name = "Clear scrollback", .shortcut = "", .action = .clear_scrollback },
+        .{ .name = "Reload config", .shortcut = "", .action = .reload_config },
     };
 
     /// What the right-button menu offers. Ordered as the menu draws them.
@@ -244,8 +277,12 @@ pub const App = struct {
             .theme_kind = theme.fromEnv(),
         };
         app.title_points = title_points;
+        if (config.load(io_backend.io())) |cfg| {
+            app.applyConfig(cfg, false);
+        }
         app.measure();
         _ = try app.tabs.addShell(app.cols, app.rows);
+        app.applyCursorDefaults();
         return app;
     }
 
@@ -425,6 +462,7 @@ pub const App = struct {
 
             const now = sdl.ticks();
             self.tickCursorBlink(now, had_input);
+            self.pollConfigReload(now);
             // Honour DECSET 2026 (Synchronized Output): while a TUI like agy is
             // mid-frame redraw, briefly hold presenting so half-cleared rows
             // never flash on screen.
@@ -615,7 +653,16 @@ pub const App = struct {
             .new_tab => self.newShellTab(),
             .close_tab => self.closeActiveTab(),
             .ssh_picker => self.openPicker(),
+            .command_palette => self.openPalette(),
             .find => self.openSearch(),
+            .clear_scrollback => {
+                if (self.tabs.active()) |tab| {
+                    tab.active().terminal.clearScrollback();
+                    self.clearSelection();
+                    self.showToast("scrollback cleared", .{});
+                }
+            },
+            .reload_config => self.reloadConfigManual(),
             .paste => self.paste(),
             .copy_line => self.copy(),
             .prev_tab => {
@@ -1339,7 +1386,7 @@ pub const App = struct {
         // markers: that is how a shell tells pasted text from typing, and why
         // pasting a command does not run it until Enter.
         const bracketed = tab.active().terminal.bracketed_paste;
-        if (needsPasteGuard(text, bracketed)) {
+        if (self.paste_guard_enabled and needsPasteGuard(text, bracketed)) {
             const now = sdl.ticks();
             const hash = std.hash.Wyhash.hash(0, text);
             if (now >= self.paste_confirm_until or self.paste_confirm_hash != hash) {
@@ -1468,22 +1515,56 @@ pub const App = struct {
     // -- ssh picker --------------------------------------------------------
 
     fn openPicker(self: *App) void {
-        if (self.picker != null) return;
+        if (self.picker != null and self.picker.?.mode == .ssh) return;
+        self.search = null;
         // Refresh ~/.ssh/config so edits made while ztabb is open appear right away.
         if (ssh.load(self.gpa, self.io_backend.io())) |fresh| {
             self.hosts.deinit();
             self.hosts = fresh;
         } else |_| {}
-        self.picker = .{};
+        self.picker = .{ .mode = .ssh };
         self.rebuildPickerRows();
         if (self.picker.?.count == 0) self.showToast("no hosts in ~/.ssh/config", .{});
     }
 
+    fn openPalette(self: *App) void {
+        if (self.picker != null and self.picker.?.mode == .palette) {
+            self.closePicker();
+            return;
+        }
+        self.search = null;
+        self.picker = .{ .mode = .palette };
+        self.rebuildPickerRows();
+    }
+
     fn rebuildPickerRows(self: *App) void {
         const p = &(self.picker.?);
+        const query = p.queryText();
+
+        if (p.mode == .palette) {
+            var count: usize = 0;
+            for (palette_entries, 0..) |entry, idx| {
+                if (query.len > 0 and
+                    !containsIgnoreCase(entry.name, query) and
+                    !containsIgnoreCase(entry.shortcut, query)) continue;
+                self.picker_rows[count] = .{
+                    .alias = entry.name,
+                    .detail = entry.shortcut,
+                };
+                self.picker_host_indices[count] = idx;
+                count += 1;
+            }
+            p.count = count;
+            if (count == 0) {
+                p.selected = 0;
+            } else if (p.selected >= count) {
+                p.selected = count - 1;
+            }
+            return;
+        }
+
         var usable: [ssh.MAX_HOSTS]ssh.Host = undefined;
         const hosts = self.hosts.connectable(&usable);
-        const query = p.queryText();
 
         var count: usize = 0;
         for (hosts, 0..) |h, host_index| {
@@ -1564,19 +1645,29 @@ pub const App = struct {
         self.rebuildPickerRows();
     }
 
-    /// Opens the highlighted host in a new tab and dismisses the picker.
+    /// Executes the highlighted command or opens the highlighted SSH host.
     fn connectSelected(self: *App) void {
         const p = self.picker orelse return;
+        const mode = p.mode;
         const selected = p.selected;
+        const count = p.count;
         self.closePicker();
+
+        if (selected >= count) return;
+        const item_index = self.picker_host_indices[selected];
+
+        if (mode == .palette) {
+            if (item_index < palette_entries.len) {
+                self.run_action(palette_entries[item_index].action);
+            }
+            return;
+        }
 
         var usable: [ssh.MAX_HOSTS]ssh.Host = undefined;
         const hosts = self.hosts.connectable(&usable);
-        if (selected >= p.count) return;
-        const host_index = self.picker_host_indices[selected];
-        if (host_index >= hosts.len) return;
+        if (item_index >= hosts.len) return;
 
-        var host = hosts[host_index];
+        var host = hosts[item_index];
         const opts = self.hosts.optionsFor(host.alias);
         host.keepalive = opts.keepalive;
         host.control_master = opts.control_master;
@@ -1585,6 +1676,56 @@ pub const App = struct {
         _ = self.tabs.addSsh(host, self.cols, self.rows) catch |err| {
             self.showToast("ssh failed: {s}", .{@errorName(err)});
         };
+    }
+
+    // -- live user config --------------------------------------------------
+
+    const CONFIG_POLL_MS: u64 = 1500;
+
+    fn applyCursorDefaults(self: *App) void {
+        for (self.tabs.slice()) |*tab| {
+            var ids: [panes.MAX_PANES]u8 = undefined;
+            for (tab.paneIds(&ids)) |id| {
+                const p = tab.pane(id) orelse continue;
+                p.terminal.cursor_style = self.default_cursor_style;
+                p.terminal.cursor_blink = self.default_cursor_blink;
+                p.terminal.dirty = true;
+            }
+        }
+    }
+
+    fn applyConfig(self: *App, cfg: config.Config, notify: bool) void {
+        self.config_hash = cfg.hash;
+        if (cfg.theme_kind) |tk| self.theme_kind = tk;
+        if (cfg.highlight) |hl| self.highlight_enabled = hl;
+        self.paste_guard_enabled = cfg.paste_guard;
+        if (cfg.cursor_style) |cs| self.default_cursor_style = cs;
+        if (cfg.cursor_blink) |cb| self.default_cursor_blink = cb;
+        if (cfg.font_points) |pt| {
+            if (pt != self.font_points) {
+                self.font_points = pt;
+                if (self.win_w > 0) self.applyGeometry();
+            }
+        }
+        self.applyCursorDefaults();
+        self.ui_dirty = true;
+        if (notify) self.showToast("config reloaded", .{});
+    }
+
+    fn pollConfigReload(self: *App, now: u64) void {
+        if (now -| self.config_checked_ms < CONFIG_POLL_MS) return;
+        self.config_checked_ms = now;
+        const cfg = config.load(self.io_backend.io()) orelse return;
+        if (cfg.hash == self.config_hash) return;
+        self.applyConfig(cfg, true);
+    }
+
+    fn reloadConfigManual(self: *App) void {
+        if (config.load(self.io_backend.io())) |cfg| {
+            self.applyConfig(cfg, true);
+        } else {
+            self.showToast("no ~/.config/ztabb/config found", .{});
+        }
     }
 
     fn reconnect(self: *App) void {
@@ -1779,14 +1920,25 @@ pub const App = struct {
         }
 
         if (self.picker) |p| {
-            self.renderer.drawHostPicker(
-                self.pickerRows(),
-                p.selected,
-                p.queryText(),
-                th_,
-                width,
-                height,
-            );
+            if (p.mode == .palette) {
+                self.renderer.drawCommandPalette(
+                    self.pickerRows(),
+                    p.selected,
+                    p.queryText(),
+                    th_,
+                    width,
+                    height,
+                );
+            } else {
+                self.renderer.drawHostPicker(
+                    self.pickerRows(),
+                    p.selected,
+                    p.queryText(),
+                    th_,
+                    width,
+                    height,
+                );
+            }
         }
         if (self.menu) |m| {
             const on = self.menuEnabled();
@@ -1957,7 +2109,10 @@ pub const Action = union(enum) {
     new_tab,
     close_tab,
     ssh_picker,
+    command_palette,
     find,
+    clear_scrollback,
+    reload_config,
     paste,
     copy_line,
     prev_tab,
@@ -2004,6 +2159,7 @@ pub fn shortcutFor(key: u32, mods: u16) ?Action {
         // the same key for both, as terminals with panes generally do.
         sdl.SDLK_W => .close_pane,
         sdl.SDLK_S => .ssh_picker,
+        sdl.SDLK_P => .command_palette,
         sdl.SDLK_F => .find,
         sdl.SDLK_V => .paste,
         sdl.SDLK_C => .copy_line,

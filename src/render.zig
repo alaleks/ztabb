@@ -1696,6 +1696,16 @@ pub const Renderer = struct {
         };
     }
 
+    const PickerChrome = struct {
+        icon: icons.Icon,
+        title: []const u8,
+        placeholder: []const u8,
+        left_col: []const u8,
+        right_col: []const u8,
+        empty_all: []const u8,
+        empty_filtered: []const u8,
+    };
+
     /// Centred modal listing ssh hosts.
     pub fn drawHostPicker(
         self: *Renderer,
@@ -1705,6 +1715,48 @@ pub const Renderer = struct {
         th: *const theme.Theme,
         width: f32,
         height: f32,
+    ) void {
+        self.drawPickerModal(hosts, selected, query, th, width, height, .{
+            .icon = .remote,
+            .title = "SSH connections",
+            .placeholder = "Search by profile, host or user\u{2026}",
+            .left_col = "PROFILE",
+            .right_col = "DESTINATION",
+            .empty_all = "No hosts in ~/.ssh/config",
+            .empty_filtered = "No matching hosts  (Esc clears search)",
+        });
+    }
+
+    /// Centred modal listing ztabb actions and shortcuts.
+    pub fn drawCommandPalette(
+        self: *Renderer,
+        commands: []const HostRow,
+        selected: usize,
+        query: []const u8,
+        th: *const theme.Theme,
+        width: f32,
+        height: f32,
+    ) void {
+        self.drawPickerModal(commands, selected, query, th, width, height, .{
+            .icon = .terminal,
+            .title = "Command Palette",
+            .placeholder = "Type a command\u{2026}",
+            .left_col = "COMMAND",
+            .right_col = "SHORTCUT",
+            .empty_all = "No commands",
+            .empty_filtered = "No matching commands  (Esc clears search)",
+        });
+    }
+
+    fn drawPickerModal(
+        self: *Renderer,
+        hosts: []const HostRow,
+        selected: usize,
+        query: []const u8,
+        th: *const theme.Theme,
+        width: f32,
+        height: f32,
+        chrome: PickerChrome,
     ) void {
         const cw: f32 = @floatFromInt(self.cellW());
         const ch: f32 = @floatFromInt(self.cellH());
@@ -1718,10 +1770,10 @@ pub const Renderer = struct {
         self.fill(x, y, p.boxW(), p.boxH(), th.bg);
 
         const icon_size = self.iconDrawSize() * 0.8;
-        self.drawIcon(.remote, x + cw, y, icon_size, ch, th.ansi[4], 0.8);
+        self.drawIcon(chrome.icon, x + cw, y, icon_size, ch, th.ansi[4], 0.8);
         const title_x = x + cw + icon_size + cw / 2;
         var title_buf: [96]u8 = undefined;
-        const title = std.mem.print(&title_buf, "SSH connections  {d} found", .{hosts.len}) catch "SSH connections";
+        const title = std.mem.print(&title_buf, "{s}  {d} found", .{ chrome.title, hosts.len }) catch chrome.title;
         _ = self.drawUiText(title, title_x, self.uiTextY(y, ch), th.ansi[4]);
 
         const search_x = x + cw / 2;
@@ -1729,21 +1781,18 @@ pub const Renderer = struct {
         self.fill(search_x, search_y, p.boxW() - cw, ch, th.tab_bar_bg);
         var search_buf: [160]u8 = undefined;
         const search = if (query.len == 0)
-            "Search by profile, host or user\u{2026}"
+            chrome.placeholder
         else
             std.mem.print(&search_buf, "Search  {s}_", .{query}) catch query;
         _ = self.drawUiText(search, x + cw, self.uiTextY(search_y, ch), th.fg);
 
         const header_y = y + ch * 2;
-        _ = self.drawUiText("PROFILE", x + cw, self.uiTextY(header_y, ch), th.tab_inactive_fg);
+        _ = self.drawUiText(chrome.left_col, x + cw, self.uiTextY(header_y, ch), th.tab_inactive_fg);
         const header_detail_x = x + cw + self.uiCellW() * @as(f32, @floatFromInt(p.nameCols()));
-        _ = self.drawUiText("DESTINATION", header_detail_x, self.uiTextY(header_y, ch), th.tab_inactive_fg);
+        _ = self.drawUiText(chrome.right_col, header_detail_x, self.uiTextY(header_y, ch), th.tab_inactive_fg);
 
         if (hosts.len == 0) {
-            const empty = if (query.len == 0)
-                "No hosts in ~/.ssh/config"
-            else
-                "No matching hosts  (Esc clears search)";
+            const empty = if (query.len == 0) chrome.empty_all else chrome.empty_filtered;
             _ = self.drawUiText(empty, x + cw, self.uiTextY(p.lineY(0), ch), th.tab_inactive_fg);
             return;
         }

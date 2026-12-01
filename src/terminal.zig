@@ -843,6 +843,16 @@ pub const Terminal = struct {
         }
     }
 
+    /// Clears all scrollback history and returns the viewport to the live screen.
+    pub fn clearScrollback(self: *Terminal) void {
+        self.sb_head = 0;
+        self.sb_len = 0;
+        self.view_offset = 0;
+        self.prompt_head = 0;
+        self.prompt_len = 0;
+        self.dirty = true;
+    }
+
     // -- screen operations -------------------------------------------------
 
     fn blankCell(self: *const Terminal) Cell {
