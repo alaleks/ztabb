@@ -71,6 +71,14 @@ main() {
     # cache; touching it is what makes the new one show up.
     as_needed touch "$target"
 
+    # Remove the staging bundle and drop it from LaunchServices so macOS does
+    # not list a duplicate ztabb in Applications / Spotlight.
+    rm -rf "$app"
+    lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    if [ -x "$lsregister" ]; then
+        "$lsregister" -u "$root/$app" >/dev/null 2>&1 || true
+    fi
+
     say ""
     say "Installed  $target"
     say "           built from $built"
