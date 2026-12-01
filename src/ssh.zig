@@ -8,8 +8,17 @@
 
 const std = @import("std");
 
-pub const MAX_HOSTS = 128;
+pub const MAX_HOSTS = 512;
 pub const MAX_FIELD = 128;
+
+/// Which connection-tuning directives `~/.ssh/config` already defines for a
+/// host, so ztabb only supplies fast/reliable defaults where the user did not.
+pub const HostOptions = struct {
+    keepalive: bool = false,
+    control_master: bool = false,
+    connect_timeout: bool = false,
+    tcp_keepalive: bool = false,
+};
 
 pub const Host = struct {
     alias: []const u8,
@@ -22,6 +31,9 @@ pub const Host = struct {
     /// The block sets `ServerAliveInterval`. ztabb then leaves keepalives to
     /// the config instead of supplying its own.
     keepalive: bool = false,
+    control_master: bool = false,
+    connect_timeout: bool = false,
+    tcp_keepalive: bool = false,
 
     /// The argument vector for connecting to this host.
     ///
@@ -61,16 +73,28 @@ pub const Config = struct {
         return out[0..n];
     }
 
+    /// Resolves which connection-tuning options `~/.ssh/config` already sets
+    /// for `alias` (in its own block, any matching pattern, or globally).
+    pub fn optionsFor(self: *const Config, alias: []const u8) HostOptions {
+        var opts: HostOptions = .{};
+        for (self.hosts) |h| {
+            const matches = if (h.is_pattern)
+                wildcardMatch(h.alias, alias)
+            else
+                std.mem.eql(u8, h.alias, alias);
+            if (!matches) continue;
+            if (h.keepalive) opts.keepalive = true;
+            if (h.control_master) opts.control_master = true;
+            if (h.connect_timeout) opts.connect_timeout = true;
+            if (h.tcp_keepalive) opts.tcp_keepalive = true;
+        }
+        return opts;
+    }
+
     /// Whether the config sets `ServerAliveInterval` for `alias`: in its own
     /// block, in a pattern that matches it, or before the first `Host`.
     pub fn keepaliveFor(self: *const Config, alias: []const u8) bool {
-        for (self.hosts) |h| {
-            if (!h.keepalive) continue;
-            if (h.is_pattern) {
-                if (wildcardMatch(h.alias, alias)) return true;
-            } else if (std.mem.eql(u8, h.alias, alias)) return true;
-        }
-        return false;
+        return self.optionsFor(alias).keepalive;
     }
 
     /// Case-insensitive, so `Web` and `web` sort together rather than the
@@ -137,13 +161,29 @@ pub fn parseText(
             continue;
         }
 
-        if (std.ascii.eqlIgnoreCase(key, "serveraliveinterval")) {
+        const is_keepalive = std.ascii.eqlIgnoreCase(key, "serveraliveinterval");
+        const is_cm = std.ascii.eqlIgnoreCase(key, "controlmaster") or std.ascii.eqlIgnoreCase(key, "controlpath");
+        const is_timeout = std.ascii.eqlIgnoreCase(key, "connecttimeout");
+        const is_tcp_ka = std.ascii.eqlIgnoreCase(key, "tcpkeepalive");
+        if (is_keepalive or is_cm or is_timeout or is_tcp_ka) {
             if (block_start) |first| {
-                for (out.items[first..]) |*host| host.keepalive = true;
+                for (out.items[first..]) |*host| {
+                    if (is_keepalive) host.keepalive = true;
+                    if (is_cm) host.control_master = true;
+                    if (is_timeout) host.connect_timeout = true;
+                    if (is_tcp_ka) host.tcp_keepalive = true;
+                }
             } else if (out.items.len < MAX_HOSTS) {
                 // Before any Host it is a global default, which is what an
                 // implicit `Host *` means.
-                try out.append(a, .{ .alias = "*", .is_pattern = true, .keepalive = true });
+                try out.append(a, .{
+                    .alias = "*",
+                    .is_pattern = true,
+                    .keepalive = is_keepalive,
+                    .control_master = is_cm,
+                    .connect_timeout = is_timeout,
+                    .tcp_keepalive = is_tcp_ka,
+                });
             }
             continue;
         }
@@ -570,6 +610,33 @@ test "keepaliveFor finds ServerAliveInterval in the block, a pattern, or the glo
     var usable: [MAX_HOSTS]Host = undefined;
     // The implicit `*` it creates is a pattern, so the picker never lists it.
     try testing.expectEqual(@as(usize, 1), global.connectable(&usable).len);
+}
+
+test "optionsFor tracks ControlMaster, ConnectTimeout and TCPKeepAlive per host and pattern" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg = Config{ .arena = undefined, .hosts = try parseForTest(a,
+        \\Host prod-*
+        \\  ControlMaster auto
+        \\  ConnectTimeout 5
+        \\Host prod-api
+        \\  TCPKeepAlive no
+        \\Host plain
+        \\  HostName plain.local
+    ) };
+    const api = cfg.optionsFor("prod-api");
+    try testing.expect(api.control_master);
+    try testing.expect(api.connect_timeout);
+    try testing.expect(api.tcp_keepalive);
+    try testing.expect(!api.keepalive);
+
+    const plain = cfg.optionsFor("plain");
+    try testing.expect(!plain.control_master);
+    try testing.expect(!plain.connect_timeout);
+    try testing.expect(!plain.tcp_keepalive);
+    try testing.expect(!plain.keepalive);
 }
 
 test "command yields a null-terminated alias" {

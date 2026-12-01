@@ -24,11 +24,12 @@ const TOAST_MS: u64 = 2200;
 /// at one frame forever costs ~60 wakeups a second in a window that is just
 /// sitting at a prompt, so it backs off while keeping new output responsive.
 pub const IdlePacer = struct {
-    /// Milliseconds of quiet before each step.
+    /// Milliseconds of quiet before each step. Kept <= 16ms so SSH output
+    /// arriving from idle still lands within one 60Hz frame.
     const SNAPPY_MS: i32 = 2;
-    const FRAME_MS: i32 = 16;
-    const RELAXED_MS: i32 = 24;
-    const IDLE_MS: i32 = 32;
+    const FRAME_MS: i32 = 8;
+    const RELAXED_MS: i32 = 12;
+    const IDLE_MS: i32 = 16;
 
     quiet_since: u64 = 0,
 
@@ -47,13 +48,13 @@ pub const IdlePacer = struct {
     }
 };
 
-test "idle pty poll timeout is at most 32 ms" {
+test "idle pty poll timeout stays within a 60Hz frame" {
     var pacer = IdlePacer{};
     pacer.activity(100);
     try std.testing.expectEqual(@as(i32, 2), pacer.waitMs(100));
-    try std.testing.expectEqual(@as(i32, 16), pacer.waitMs(300));
-    try std.testing.expectEqual(@as(i32, 24), pacer.waitMs(800));
-    try std.testing.expectEqual(@as(i32, 32), pacer.waitMs(3200));
+    try std.testing.expectEqual(@as(i32, 8), pacer.waitMs(300));
+    try std.testing.expectEqual(@as(i32, 12), pacer.waitMs(800));
+    try std.testing.expectEqual(@as(i32, 16), pacer.waitMs(3200));
 }
 
 pub const App = struct {
@@ -95,6 +96,13 @@ pub const App = struct {
     pacer: IdlePacer = .{},
     /// The last presented frame, used to coalesce bursts of terminal output.
     last_frame_ms: ?u64 = null,
+    /// Set during `pumpEvents` only when bytes were actually written to a pty,
+    /// so `awaitEcho` never blocks the loop on mouse motion or key-up events.
+    pty_wrote: bool = false,
+    /// Fractional trackpad scroll accumulator so slow gestures never drop.
+    wheel_accum: f32 = 0,
+    /// When the active pane first entered DECSET 2026 synchronized output.
+    sync_since_ms: ?u64 = null,
     /// The range the mouse is drawing, or has drawn, over the terminal.
     selection: ?term.Selection = null,
     dragging: bool = false,
@@ -320,9 +328,13 @@ pub const App = struct {
     }
 
     /// How long to wait for the shell to echo a keystroke before drawing the
-    /// frame. Long enough for a local shell, short enough that a wedged one
-    /// costs a single frame.
-    const ECHO_WAIT_MS: i32 = 6;
+    /// frame. Shorter for SSH where RTT is network-bound.
+    const ECHO_WAIT_LOCAL_MS: i32 = 5;
+    const ECHO_WAIT_SSH_MS: i32 = 2;
+    /// Maximum hold while a TUI holds DECSET 2026 (Synchronized Output) open.
+    const SYNC_HOLD_MS: u64 = 16;
+    /// Coalescing interval for pure-output bursts (~120Hz capable displays).
+    const OUTPUT_FRAME_MS: u64 = 8;
 
     /// Redraws while the desktop holds the event loop hostage.
     ///
@@ -370,10 +382,14 @@ pub const App = struct {
         defer sdl.removeEventWatch(onWindowEvent, self);
 
         while (self.running) {
+            self.pty_wrote = false;
             const had_input = self.pumpEvents();
-            // The echo is what the user is waiting to see, so give it the
-            // chance to arrive before this frame is drawn.
-            if (had_input) self.tabs.awaitEcho(ECHO_WAIT_MS);
+            // Only wait for an echo when we actually wrote to the pty — never
+            // on mouse motion, key-up, or window events.
+            if (self.pty_wrote) {
+                const is_ssh = if (self.tabs.active()) |tab| tab.kind == .ssh else false;
+                self.tabs.awaitEcho(if (is_ssh) ECHO_WAIT_SSH_MS else ECHO_WAIT_LOCAL_MS);
+            }
             const had_output = self.tabs.pumpAll();
             if (had_output) self.takeClipboards();
             const scrolled = self.autoScroll();
@@ -381,24 +397,41 @@ pub const App = struct {
             const connecting = self.tabs.anyConnecting() or self.marqueeRunning();
             if (connecting) self.ui_dirty = true;
             if (self.tabs.reapExited() > 0) {
+                self.hover_tab = null;
+                self.tab_drag = null;
                 self.ui_dirty = true;
                 if (self.tabs.count == 0) self.running = false;
             }
             self.expireToast();
 
+            const now = sdl.ticks();
+            // Honour DECSET 2026 (Synchronized Output): while a TUI like agy is
+            // mid-frame redraw, briefly hold presenting so half-cleared rows
+            // never flash on screen.
+            const syncing = if (self.tabs.active()) |tab| tab.active().terminal.sync_output else false;
+            var hold_for_sync = false;
+            if (syncing) {
+                if (self.sync_since_ms == null) self.sync_since_ms = now;
+                if (now -| self.sync_since_ms.? < SYNC_HOLD_MS) hold_for_sync = true;
+            } else {
+                self.sync_since_ms = null;
+            }
+
             // Keep draining a busy pty, but do not draw a complete window for
             // every chunk it yields. Input and interface changes draw at once;
             // a final dirty screen also draws when the burst goes quiet.
-            const now = sdl.ticks();
             const output_only = had_output and !had_input and !scrolled and !self.ui_dirty;
-            if (!output_only or self.last_frame_ms == null or
-                now -| self.last_frame_ms.? >= IdlePacer.FRAME_MS)
+            if (!hold_for_sync and (!output_only or self.last_frame_ms == null or
+                now -| self.last_frame_ms.? >= OUTPUT_FRAME_MS))
             {
                 self.render();
             }
 
-            if (had_input or had_output or scrolled) {
+            if (had_input or had_output or scrolled or hold_for_sync) {
                 self.pacer.activity(now);
+                if (hold_for_sync and !had_output and !had_input) {
+                    self.tabs.awaitEcho(2);
+                }
                 continue;
             }
             // Cap animated frames even when the renderer has no vsync. The
@@ -423,15 +456,31 @@ pub const App = struct {
     }
 
     fn handleEvent(self: *App, event: *const sdl.Event) void {
-        // Any event at all can change what the window should show.
-        self.ui_dirty = true;
         switch (event.type_) {
             sdl.EVENT_QUIT => self.running = false,
-            sdl.EVENT_WINDOW_RESIZED, sdl.EVENT_WINDOW_PIXEL_SIZE_CHANGED => self.applyGeometry(),
-            sdl.EVENT_KEY_DOWN => self.onKeyDown(event.key),
-            sdl.EVENT_TEXT_INPUT => self.onTextInput(event.text),
-            sdl.EVENT_MOUSE_BUTTON_DOWN => self.onMouseDown(event.button),
-            sdl.EVENT_MOUSE_BUTTON_UP => self.onMouseUp(event.button),
+            sdl.EVENT_WINDOW_EXPOSED => self.ui_dirty = true,
+            sdl.EVENT_WINDOW_RESIZED, sdl.EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+                self.ui_dirty = true;
+                self.applyGeometry();
+            },
+            sdl.EVENT_KEY_DOWN => {
+                self.ui_dirty = true;
+                self.onKeyDown(event.key);
+            },
+            sdl.EVENT_TEXT_INPUT => {
+                self.ui_dirty = true;
+                self.onTextInput(event.text);
+            },
+            sdl.EVENT_MOUSE_BUTTON_DOWN => {
+                self.ui_dirty = true;
+                self.onMouseDown(event.button);
+            },
+            sdl.EVENT_MOUSE_BUTTON_UP => {
+                self.ui_dirty = true;
+                self.onMouseUp(event.button);
+            },
+            // Mouse motion marks `ui_dirty` only when hover/drag/selection
+            // actually changes, avoiding 60fps idle redraws on cursor moves.
             sdl.EVENT_MOUSE_MOTION => self.onMouseMotion(event.motion),
             sdl.EVENT_MOUSE_WHEEL => self.onWheel(event.wheel),
             else => {},
@@ -527,6 +576,7 @@ pub const App = struct {
         // A key that produced its own bytes must not also arrive as text.
         self.text_gate.claim();
         tab.active().pty.write(bytes) catch {};
+        self.pty_wrote = true;
     }
 
     fn run_action(self: *App, action: Action) void {
@@ -596,6 +646,7 @@ pub const App = struct {
         tab.active().terminal.scrollToBottom();
         self.clearSelection();
         tab.active().pty.write(std.mem.span(text)) catch {};
+        self.pty_wrote = true;
     }
 
     /// Mouse positions arrive in window points; the grid is laid out in
@@ -706,6 +757,8 @@ pub const App = struct {
             },
             .close => |i| {
                 self.tabs.closeTab(i) catch {};
+                self.hover_tab = null;
+                self.tab_drag = null;
                 if (self.tabs.count == 0) self.running = false;
             },
             .none => {},
@@ -922,6 +975,8 @@ pub const App = struct {
                     else => self.tabs.count,
                 };
                 self.tabs.closeRange(start, end) catch return;
+                self.hover_tab = null;
+                self.tab_drag = null;
                 self.clearSelection();
                 if (self.tabs.count == 0) self.running = false;
             },
@@ -956,6 +1011,7 @@ pub const App = struct {
                 if (target) |to| {
                     if (self.tabs.moveTab(from, to)) |_| {
                         self.tab_drag = to;
+                        self.ui_dirty = true;
                     } else |_| {
                         self.tab_drag = null;
                     }
@@ -1094,8 +1150,16 @@ pub const App = struct {
         // hidden behind it.
         if (self.picker != null or self.menu != null) return;
         const tab = self.tabs.active() orelse return;
-        const lines: i32 = @intFromFloat(@round(ev.y * @as(f32, WHEEL_LINES)));
+        // Accumulate fractional trackpad scroll deltas so slow gestures stay
+        // smooth instead of rounding down to zero.
+        if ((ev.y > 0 and self.wheel_accum < 0) or (ev.y < 0 and self.wheel_accum > 0)) {
+            self.wheel_accum = 0;
+        }
+        self.wheel_accum += ev.y * @as(f32, WHEEL_LINES);
+        const lines: i32 = @intFromFloat(@trunc(self.wheel_accum));
         if (lines == 0) return;
+        self.wheel_accum -= @floatFromInt(lines);
+        self.ui_dirty = true;
 
         const p = tab.active();
         const up = lines > 0;
@@ -1187,6 +1251,8 @@ pub const App = struct {
             return;
         }
         self.tabs.closeTab(self.tabs.active_idx) catch {};
+        self.hover_tab = null;
+        self.tab_drag = null;
         if (self.tabs.count == 0) self.running = false;
     }
 
@@ -1319,6 +1385,11 @@ pub const App = struct {
 
     fn openPicker(self: *App) void {
         if (self.picker != null) return;
+        // Refresh ~/.ssh/config so edits made while ztabb is open appear right away.
+        if (ssh.load(self.gpa, self.io_backend.io())) |fresh| {
+            self.hosts.deinit();
+            self.hosts = fresh;
+        } else |_| {}
         self.picker = .{};
         self.rebuildPickerRows();
         if (self.picker.?.count == 0) self.showToast("no hosts in ~/.ssh/config", .{});
@@ -1422,7 +1493,11 @@ pub const App = struct {
         if (host_index >= hosts.len) return;
 
         var host = hosts[host_index];
-        host.keepalive = self.hosts.keepaliveFor(host.alias);
+        const opts = self.hosts.optionsFor(host.alias);
+        host.keepalive = opts.keepalive;
+        host.control_master = opts.control_master;
+        host.connect_timeout = opts.connect_timeout;
+        host.tcp_keepalive = opts.tcp_keepalive;
         _ = self.tabs.addSsh(host, self.cols, self.rows) catch |err| {
             self.showToast("ssh failed: {s}", .{@errorName(err)});
         };
@@ -1466,6 +1541,7 @@ pub const App = struct {
         self.ui_dirty = false;
 
         const th_ = self.th();
+        self.renderer.setThemeKind(th_.kind);
         sdl.setRenderDrawRgb(self.renderer.r, th_.bg);
         sdl.renderClear(self.renderer.r) catch return;
 

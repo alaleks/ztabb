@@ -6,13 +6,14 @@
 // It is a Modified Version of that Font Software and is licensed under
 // the SIL Open Font License 1.1 -- see NOTICE and licenses/ -- not under
 // ztabb's MIT licence.
-// Glyph coverage lives in font.dat: 4203 glyphs per section,
+// Glyph coverage lives in font.dat: 4338 glyphs per section,
 // one byte per pixel, sections listed below.
-// Baked from JetBrains Mono.
+// Baked from JetBrains Mono (Medium 500 / ExtraBold 800, macOS smoothing).
 
-pub const glyph_count: usize = 4203;
+pub const range_glyph_count: usize = 4203;
+pub const glyph_count: usize = 4338;
 
-/// 0 = regular, 1 = bold, 2 = medium.
+/// 0 = regular (Medium 500), 1 = bold (ExtraBold 800), 2 = medium (UI 500).
 pub const Section = struct {
     w: u32,
     h: u32,
@@ -24,30 +25,30 @@ pub const Section = struct {
 };
 
 pub const sections = [_]Section{
-    .{ .w = 6, .h = 13, .weight = 2, .points = 10, .density = 1, .offset = 0 },
-    .{ .w = 7, .h = 15, .weight = 2, .points = 11, .density = 1, .offset = 327834 },
-    .{ .w = 8, .h = 17, .weight = 2, .points = 13, .density = 1, .offset = 769149 },
-    .{ .w = 7, .h = 15, .weight = 0, .points = 11, .density = 1, .offset = 1340757 },
-    .{ .w = 7, .h = 15, .weight = 1, .points = 11, .density = 1, .offset = 1782072 },
-    .{ .w = 8, .h = 17, .weight = 0, .points = 13, .density = 1, .offset = 2223387 },
-    .{ .w = 8, .h = 17, .weight = 1, .points = 13, .density = 1, .offset = 2794995 },
-    .{ .w = 10, .h = 21, .weight = 0, .points = 16, .density = 1, .offset = 3366603 },
-    .{ .w = 10, .h = 21, .weight = 1, .points = 16, .density = 1, .offset = 4249233 },
-    .{ .w = 12, .h = 26, .weight = 2, .points = 10, .density = 2, .offset = 5131863 },
-    .{ .w = 14, .h = 30, .weight = 2, .points = 11, .density = 2, .offset = 6443199 },
-    .{ .w = 16, .h = 34, .weight = 2, .points = 13, .density = 2, .offset = 8208459 },
-    .{ .w = 14, .h = 30, .weight = 0, .points = 11, .density = 2, .offset = 10494891 },
-    .{ .w = 14, .h = 30, .weight = 1, .points = 11, .density = 2, .offset = 12260151 },
-    .{ .w = 16, .h = 34, .weight = 0, .points = 13, .density = 2, .offset = 14025411 },
-    .{ .w = 16, .h = 34, .weight = 1, .points = 13, .density = 2, .offset = 16311843 },
-    .{ .w = 20, .h = 42, .weight = 0, .points = 16, .density = 2, .offset = 18598275 },
-    .{ .w = 20, .h = 42, .weight = 1, .points = 16, .density = 2, .offset = 22128795 },
+    .{ .w = 7, .h = 15, .weight = 2, .points = 11, .density = 1, .offset = 0 },
+    .{ .w = 7, .h = 16, .weight = 2, .points = 12, .density = 1, .offset = 455490 },
+    .{ .w = 8, .h = 18, .weight = 2, .points = 14, .density = 1, .offset = 941346 },
+    .{ .w = 7, .h = 16, .weight = 0, .points = 12, .density = 1, .offset = 1566018 },
+    .{ .w = 7, .h = 16, .weight = 1, .points = 12, .density = 1, .offset = 2051874 },
+    .{ .w = 8, .h = 18, .weight = 0, .points = 14, .density = 1, .offset = 2537730 },
+    .{ .w = 8, .h = 18, .weight = 1, .points = 14, .density = 1, .offset = 3162402 },
+    .{ .w = 10, .h = 21, .weight = 0, .points = 16, .density = 1, .offset = 3787074 },
+    .{ .w = 10, .h = 21, .weight = 1, .points = 16, .density = 1, .offset = 4698054 },
+    .{ .w = 13, .h = 29, .weight = 2, .points = 11, .density = 2, .offset = 5609034 },
+    .{ .w = 14, .h = 32, .weight = 2, .points = 12, .density = 2, .offset = 7244460 },
+    .{ .w = 17, .h = 37, .weight = 2, .points = 14, .density = 2, .offset = 9187884 },
+    .{ .w = 14, .h = 32, .weight = 0, .points = 12, .density = 2, .offset = 11916486 },
+    .{ .w = 14, .h = 32, .weight = 1, .points = 12, .density = 2, .offset = 13859910 },
+    .{ .w = 17, .h = 37, .weight = 0, .points = 14, .density = 2, .offset = 15803334 },
+    .{ .w = 17, .h = 37, .weight = 1, .points = 14, .density = 2, .offset = 18531936 },
+    .{ .w = 19, .h = 42, .weight = 0, .points = 16, .density = 2, .offset = 21260538 },
+    .{ .w = 19, .h = 42, .weight = 1, .points = 16, .density = 2, .offset = 24722262 },
 };
 
 /// Terminal point sizes, smallest first; the middle one is the default.
-pub const term_points = [_]u32{ 11, 13, 16 };
+pub const term_points = [_]u32{ 12, 14, 16 };
 /// The interface size that goes with each terminal size.
-pub const ui_points = [_]u32{ 10, 11, 13 };
+pub const ui_points = [_]u32{ 11, 12, 14 };
 
 pub const Range = struct { lo: u21, hi: u21, base: u16 };
 
@@ -79,4 +80,67 @@ pub const ranges = [_]Range{
     .{ .lo = 0x1F7E0, .hi = 0x1F7EB, .base = 3791 },
     .{ .lo = 0x1F900, .hi = 0x1F9FF, .base = 3803 },
     .{ .lo = 0x1FA70, .hi = 0x1FAFF, .base = 4059 },
+};
+
+pub const Ligature = struct { seq: []const u8, base: u16 };
+
+pub const ligatures = [_]Ligature{
+    .{ .seq = "===", .base = 4203 },
+    .{ .seq = "!==", .base = 4206 },
+    .{ .seq = "==>", .base = 4209 },
+    .{ .seq = "<==", .base = 4212 },
+    .{ .seq = "<=>", .base = 4215 },
+    .{ .seq = "-->", .base = 4218 },
+    .{ .seq = "<--", .base = 4221 },
+    .{ .seq = "<->", .base = 4224 },
+    .{ .seq = "...", .base = 4227 },
+    .{ .seq = "///", .base = 4230 },
+    .{ .seq = "###", .base = 4233 },
+    .{ .seq = "---", .base = 4236 },
+    .{ .seq = "~~~", .base = 4239 },
+    .{ .seq = "<<=", .base = 4242 },
+    .{ .seq = ">>=", .base = 4245 },
+    .{ .seq = "::=", .base = 4248 },
+    .{ .seq = "<<<", .base = 4251 },
+    .{ .seq = ">>>", .base = 4254 },
+    .{ .seq = "=/=", .base = 4257 },
+    .{ .seq = "->", .base = 4260 },
+    .{ .seq = "=>", .base = 4262 },
+    .{ .seq = "<-", .base = 4264 },
+    .{ .seq = "!=", .base = 4266 },
+    .{ .seq = "==", .base = 4268 },
+    .{ .seq = "<=", .base = 4270 },
+    .{ .seq = ">=", .base = 4272 },
+    .{ .seq = "::", .base = 4274 },
+    .{ .seq = ":=", .base = 4276 },
+    .{ .seq = "&&", .base = 4278 },
+    .{ .seq = "||", .base = 4280 },
+    .{ .seq = "//", .base = 4282 },
+    .{ .seq = "/*", .base = 4284 },
+    .{ .seq = "*/", .base = 4286 },
+    .{ .seq = "++", .base = 4288 },
+    .{ .seq = "--", .base = 4290 },
+    .{ .seq = "<<", .base = 4292 },
+    .{ .seq = ">>", .base = 4294 },
+    .{ .seq = "..", .base = 4296 },
+    .{ .seq = "|>", .base = 4298 },
+    .{ .seq = "<|", .base = 4300 },
+    .{ .seq = "??", .base = 4302 },
+    .{ .seq = "?.", .base = 4304 },
+    .{ .seq = "+=", .base = 4306 },
+    .{ .seq = "-=", .base = 4308 },
+    .{ .seq = "*=", .base = 4310 },
+    .{ .seq = "/=", .base = 4312 },
+    .{ .seq = "**", .base = 4314 },
+    .{ .seq = "|=", .base = 4316 },
+    .{ .seq = "&=", .base = 4318 },
+    .{ .seq = "~=", .base = 4320 },
+    .{ .seq = "~~", .base = 4322 },
+    .{ .seq = "<>", .base = 4324 },
+    .{ .seq = "!!", .base = 4326 },
+    .{ .seq = "##", .base = 4328 },
+    .{ .seq = "~>", .base = 4330 },
+    .{ .seq = "<~", .base = 4332 },
+    .{ .seq = "</", .base = 4334 },
+    .{ .seq = "/>", .base = 4336 },
 };

@@ -62,6 +62,9 @@ const POLLIN: c_short = 0x0001;
 // Taken from the platform's own definitions rather than written out: the BSD
 // and Linux values differ (EAGAIN is 35 on one and 11 on the other, O_NONBLOCK
 // 0x4 against 0x800), and hardcoding either set silently misreads the other.
+const F_GETFD: c_int = posix.F.GETFD;
+const F_SETFD: c_int = posix.F.SETFD;
+const FD_CLOEXEC: c_int = posix.FD_CLOEXEC;
 const F_GETFL: c_int = posix.F.GETFL;
 const F_SETFL: c_int = posix.F.SETFL;
 const O_NONBLOCK: c_int = @bitCast(@as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
@@ -120,6 +123,12 @@ pub const Pty = struct {
             _ = libc.close(master);
             _ = libc.close(slave);
         }
+        // Prevent other tabs' forked shells and ssh children from inheriting
+        // this pty's descriptors (a leaked master keeps a closed tab's child alive).
+        const mfd = libc.fcntl(master, F_GETFD, @as(c_int, 0));
+        if (mfd >= 0) _ = libc.fcntl(master, F_SETFD, mfd | FD_CLOEXEC);
+        const sfd = libc.fcntl(slave, F_GETFD, @as(c_int, 0));
+        if (sfd >= 0) _ = libc.fcntl(slave, F_SETFD, sfd | FD_CLOEXEC);
 
         var env = buildEnv(extra_env);
 
@@ -444,4 +453,13 @@ test "buildEnv puts overrides first and drops the inherited duplicate" {
     }
     try testing.expectEqual(@as(usize, 1), seen_term);
     try testing.expect(i < Env.MAX_ENV);
+}
+
+test "spawn sets FD_CLOEXEC on master so other children never inherit it" {
+    const argv = [_][*:0]const u8{ "/bin/cat", "-u" };
+    var pty = try Pty.spawn(&argv, &.{}, 80, 24);
+    defer pty.close();
+    const flags = libc.fcntl(pty.master, F_GETFD, @as(c_int, 0));
+    try testing.expect(flags >= 0);
+    try testing.expect((flags & FD_CLOEXEC) != 0);
 }

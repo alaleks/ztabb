@@ -50,7 +50,9 @@ pub const Attrs = packed struct {
     inverse: bool = false,
     strike: bool = false,
     hidden: bool = false,
-    _pad: u1 = 0,
+    /// Left half of a double-width character (emoji, CJK). The cell right
+    /// beside it holds `ch == 0` as a continuation spacer.
+    wide: bool = false,
 };
 
 pub const Cell = struct {
@@ -69,6 +71,7 @@ const SavedCursor = struct {
     fg: Color = .default,
     bg: Color = .default,
     attrs: Attrs = .{},
+    auto_wrap: bool = true,
 };
 
 const ParseState = enum {
@@ -82,7 +85,7 @@ const ParseState = enum {
     charset,
 };
 
-pub const MAX_PARAMS = 16;
+pub const MAX_PARAMS = 32;
 pub const MAX_TITLE = 128;
 /// Largest OSC 52 payload accepted, in base64 bytes: a few megabytes of text.
 pub const MAX_CLIPBOARD = 8 << 20;
@@ -104,6 +107,17 @@ pub const Terminal = struct {
     /// Set by the last printed glyph reaching the right margin; the wrap only
     /// happens when another glyph arrives (DEC "pending wrap").
     wrap_pending: bool = false,
+    /// DECAWM (DECSET 7): wrap to the next row at the right margin. When off,
+    /// characters written past the edge overwrite the last column instead.
+    auto_wrap: bool = true,
+    /// DECSET 2026 (Synchronized Output): true while a program is mid-frame
+    /// redraw so the renderer can wait briefly instead of showing torn output.
+    sync_output: bool = false,
+    /// Last graphic character printed, for CSI `b` (REP) and U+FE0F promotion.
+    last_ch: u21 = 0,
+    /// True right after U+200D (ZWJ), so the joined emoji does not advance the
+    /// cursor by another 2 columns and desync line wrapping.
+    in_zwj: bool = false,
 
     fg: Color = .default,
     bg: Color = .default,
@@ -153,10 +167,17 @@ pub const Terminal = struct {
 
     state: ParseState = .ground,
     params: [MAX_PARAMS]u32 = @splat(0),
+    /// Separator before each parameter (`:` for ITU T.416 subparameters, `;` or 0 otherwise).
+    param_sep: [MAX_PARAMS]u8 = @splat(0),
     param_count: usize = 0,
     param_active: bool = false,
     /// CSI private marker such as `?` in `ESC [ ? 25 l`.
     csi_private: u8 = 0,
+    /// CSI intermediate byte (0x20..0x2F), e.g. ` ` in `CSI 2 SP q`.
+    csi_intermediate: u8 = 0,
+    /// Pending terminal-to-host response bytes (e.g. CPR `\x1b[row;colR`).
+    reply_buf: [64]u8 = @splat(0),
+    reply_len: usize = 0,
     osc_buf: [MAX_TITLE]u8 = @splat(0),
     osc_len: usize = 0,
     /// OSC 52 is the one string too long for `osc_buf`, so it grows here.
@@ -198,7 +219,7 @@ pub const Terminal = struct {
         const c = @max(cols, 1);
         const r = @max(rows, 1);
 
-        const cells = try gpa.alloc(Cell, c * r);
+        const cells = try gpa.alloc(Cell, @as(usize, c) * r);
         errdefer gpa.free(cells);
         @memset(cells, Cell.blank);
 
@@ -280,7 +301,7 @@ pub const Terminal = struct {
         // Every buffer is allocated before any of them is installed, so a
         // failure part-way through leaves the terminal exactly as it was
         // rather than with buffers of mismatched sizes.
-        const new_cells = try self.gpa.alloc(Cell, c * r);
+        const new_cells = try self.gpa.alloc(Cell, @as(usize, c) * r);
         errdefer self.gpa.free(new_cells);
         @memset(new_cells, Cell.blank);
 
@@ -289,7 +310,7 @@ pub const Terminal = struct {
         @memset(new_wrapped, false);
 
         const new_alt: ?[]Cell = if (self.alt != null) blk: {
-            const a = try self.gpa.alloc(Cell, c * r);
+            const a = try self.gpa.alloc(Cell, @as(usize, c) * r);
             @memset(a, Cell.blank);
             break :blk a;
         } else null;
@@ -325,14 +346,28 @@ pub const Terminal = struct {
         for (0..copy_rows) |row| {
             const src = self.cells[self.idx(@intCast(row), 0)..][0..copy_cols];
             @memcpy(new_cells[row * c ..][0..copy_cols], src);
+            // If clipping split a wide character in half at the right edge, blank it.
+            if (copy_cols > 0 and copy_cols < self.cols and new_cells[row * c + copy_cols - 1].attrs.wide) {
+                new_cells[row * c + copy_cols - 1] = Cell.blank;
+            }
             new_wrapped[row] = self.wrapAt(@intCast(row)).*;
         }
 
         if (new_alt) |a| {
-            self.gpa.free(self.alt.?);
+            // Preserve the saved primary screen across resizes while inside
+            // an alternate-screen app (e.g. agy, vim, htop).
+            const old_alt = self.alt.?;
+            for (0..copy_rows) |row| {
+                const phys = (@as(u32, @intCast(row)) + self.alt_base) % self.rows;
+                const src = old_alt[@as(usize, phys) * self.cols ..][0..copy_cols];
+                @memcpy(a[row * c ..][0..copy_cols], src);
+                if (copy_cols > 0 and copy_cols < self.cols and a[row * c + copy_cols - 1].attrs.wide) {
+                    a[row * c + copy_cols - 1] = Cell.blank;
+                }
+                if (phys < self.alt_wrapped.len) new_alt_wrapped[row] = self.alt_wrapped[phys];
+            }
+            self.gpa.free(old_alt);
             self.alt = a;
-            const keep = @min(self.alt_wrapped.len, new_alt_wrapped.len);
-            @memcpy(new_alt_wrapped[0..keep], self.alt_wrapped[0..keep]);
             self.gpa.free(self.alt_wrapped);
             self.alt_wrapped = new_alt_wrapped;
         }
@@ -516,6 +551,9 @@ pub const Terminal = struct {
                 const take = if (from < line.len) @min(@as(usize, c), line.len - from) else 0;
                 self.copyLogical(at, from, dst[0..take]);
                 @memset(dst[take..], Cell.blank);
+                // Never leave half a double-width character stranded across a reflow seam.
+                if (take > 0 and dst[0].ch == 0) dst[0] = Cell.blank;
+                if (take == c and dst[c - 1].attrs.wide) dst[c - 1] = Cell.blank;
                 if (to_history)
                     new_sb_wrapped[slot - drop_before] = k + 1 < out
                 else
@@ -777,41 +815,342 @@ pub const Terminal = struct {
         }
     }
 
-    pub fn putChar(self: *Terminal, ch: u21) void {
-        // shortcut: zero-width marks are dropped rather than combined into the previous cell.
-        if (zeroWidth(ch)) return;
-        if (self.wrap_pending) {
-            // The row ran out of columns rather than ending: mark it as
-            // continuing before `newline` possibly retires it to history.
-            self.wrapAt(self.cursor_row).* = true;
-            self.cursor_col = 0;
-            self.newline();
+    /// Blanks the partner cell when overwriting either half of a double-width character.
+    fn clearWideOverlap(self: *Terminal, row: u32, col: u32) void {
+        const at = self.idx(row, col);
+        const existing = self.cells[at];
+        if (existing.ch == 0 and col > 0) {
+            const left = self.idx(row, col - 1);
+            if (self.cells[left].attrs.wide) self.cells[left] = self.blankCell();
+        } else if (existing.attrs.wide and col + 1 < self.cols) {
+            const right = self.idx(row, col + 1);
+            if (self.cells[right].ch == 0) self.cells[right] = self.blankCell();
         }
+    }
+
+    pub fn putChar(self: *Terminal, ch: u21) void {
+        if (ch == 0x200D) {
+            // Zero-width joiner: absorb the next joined emoji codepoint into
+            // the same visual cell span so sequences like 👨‍💻 stay 2 columns.
+            self.in_zwj = true;
+            return;
+        }
+        if (ch == 0xFE0F) {
+            // Emoji presentation selector: promote text-default emoji symbols
+            // (e.g. ⚠️, ⚙️, ✔️) to 2-column width to match modern TUIs.
+            self.promoteLastToWide();
+            return;
+        }
+        if (zeroWidth(ch)) return;
+        if (self.in_zwj) {
+            self.in_zwj = false;
+            return;
+        }
+
+        self.last_ch = ch;
+        const w: u32 = if (self.cols >= 2 and isWide(ch)) 2 else 1;
+
+        if (self.wrap_pending) {
+            if (self.auto_wrap) {
+                // The row ran out of columns rather than ending: mark it as
+                // continuing before `newline` possibly retires it to history.
+                self.wrapAt(self.cursor_row).* = true;
+                self.cursor_col = 0;
+                self.newline();
+            } else {
+                self.wrap_pending = false;
+            }
+        }
+
+        if (w == 2) {
+            if (self.cursor_col + 1 >= self.cols) {
+                if (self.auto_wrap) {
+                    self.clearWideOverlap(self.cursor_row, self.cursor_col);
+                    self.cells[self.idx(self.cursor_row, self.cursor_col)] = self.blankCell();
+                    self.wrapAt(self.cursor_row).* = true;
+                    self.cursor_col = 0;
+                    self.newline();
+                } else {
+                    self.cursor_col = self.cols - 2;
+                }
+            }
+            self.clearWideOverlap(self.cursor_row, self.cursor_col);
+            self.clearWideOverlap(self.cursor_row, self.cursor_col + 1);
+            var attrs = self.attrs;
+            attrs.wide = true;
+            self.cells[self.idx(self.cursor_row, self.cursor_col)] = .{
+                .ch = ch,
+                .fg = self.fg,
+                .bg = self.bg,
+                .attrs = attrs,
+            };
+            self.cells[self.idx(self.cursor_row, self.cursor_col + 1)] = .{
+                .ch = 0,
+                .fg = self.fg,
+                .bg = self.bg,
+                .attrs = .{},
+            };
+            if (self.cursor_col + 2 >= self.cols) {
+                self.cursor_col = self.cols - 1;
+                if (self.auto_wrap) self.wrap_pending = true;
+            } else {
+                self.cursor_col += 2;
+            }
+            self.dirty = true;
+            return;
+        }
+
+        self.clearWideOverlap(self.cursor_row, self.cursor_col);
+        var attrs = self.attrs;
+        attrs.wide = false;
         self.cells[self.idx(self.cursor_row, self.cursor_col)] = .{
             .ch = ch,
             .fg = self.fg,
             .bg = self.bg,
-            .attrs = self.attrs,
+            .attrs = attrs,
         };
         if (self.cursor_col + 1 >= self.cols) {
-            self.wrap_pending = true;
+            if (self.auto_wrap) self.wrap_pending = true;
         } else {
             self.cursor_col += 1;
         }
         self.dirty = true;
     }
 
+    /// Promotes the immediately preceding narrow emoji-capable symbol to width 2
+    /// when `U+FE0F` arrives, keeping cursor alignment in sync with wcwidth/TUIs.
+    fn promoteLastToWide(self: *Terminal) void {
+        if (self.cols < 2 or !emojiTextDefault(self.last_ch)) return;
+        const col: u32 = if (self.wrap_pending)
+            self.cols - 1
+        else if (self.cursor_col > 0)
+            self.cursor_col - 1
+        else
+            return;
+        const at = self.idx(self.cursor_row, col);
+        const prev = self.cells[at];
+        if (prev.ch != self.last_ch or prev.attrs.wide) return;
+
+        if (col + 1 >= self.cols) {
+            if (!self.auto_wrap) return;
+            // Move the symbol onto the next row where both columns fit.
+            self.cells[at] = self.blankCell();
+            self.wrapAt(self.cursor_row).* = true;
+            self.cursor_col = 0;
+            self.newline();
+            var attrs = prev.attrs;
+            attrs.wide = true;
+            self.cells[self.idx(self.cursor_row, 0)] = .{
+                .ch = prev.ch,
+                .fg = prev.fg,
+                .bg = prev.bg,
+                .attrs = attrs,
+            };
+            self.cells[self.idx(self.cursor_row, 1)] = .{
+                .ch = 0,
+                .fg = prev.fg,
+                .bg = prev.bg,
+                .attrs = .{},
+            };
+            if (self.cols == 2) {
+                self.cursor_col = 1;
+                self.wrap_pending = true;
+            } else {
+                self.cursor_col = 2;
+            }
+        } else {
+            self.clearWideOverlap(self.cursor_row, col + 1);
+            self.cells[at].attrs.wide = true;
+            self.cells[self.idx(self.cursor_row, col + 1)] = .{
+                .ch = 0,
+                .fg = prev.fg,
+                .bg = prev.bg,
+                .attrs = .{},
+            };
+            if (col + 2 >= self.cols) {
+                self.cursor_col = self.cols - 1;
+                if (self.auto_wrap) self.wrap_pending = true;
+            } else {
+                self.cursor_col = col + 2;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Symbols that default to 1 column in text presentation but widen to 2
+    /// columns when followed by U+FE0F (emoji presentation selector).
+    fn emojiTextDefault(cp: u21) bool {
+        return switch (cp) {
+            0x00A9,
+            0x00AE, // © ®
+            0x203C,
+            0x2049, // ‼ ⁉
+            0x2122,
+            0x2139, // ™ ℹ
+            0x2194...0x2199,
+            0x21A9...0x21AA, // arrows
+            0x2328,
+            0x23CF,
+            0x23ED...0x23EF,
+            0x23F1...0x23F2, // media/tech
+            0x24C2, // Ⓜ
+            0x25AA...0x25AB,
+            0x25B6,
+            0x25C0,
+            0x25FB...0x25FC, // geometric
+            0x2600...0x2604,
+            0x260E,
+            0x2611,
+            0x2618,
+            0x261D,
+            0x2620,
+            0x2622...0x2623,
+            0x2626,
+            0x262A,
+            0x262E...0x262F,
+            0x2638...0x263A,
+            0x2640,
+            0x2642,
+            0x265F...0x2660,
+            0x2663,
+            0x2665...0x2666,
+            0x2668,
+            0x267B,
+            0x267E,
+            0x2692,
+            0x2694...0x2697,
+            0x2699,
+            0x269B...0x269C,
+            0x26A0,
+            0x26A7,
+            0x26B0...0x26B1,
+            0x26C8,
+            0x26CF,
+            0x26D1,
+            0x26D3,
+            0x26E9,
+            0x26F0...0x26F1,
+            0x26F4,
+            0x26F7...0x26F9,
+            0x2702,
+            0x2708...0x2709,
+            0x270C...0x270D,
+            0x270F,
+            0x2712,
+            0x2714,
+            0x2716,
+            0x271D,
+            0x2721,
+            0x2733...0x2734,
+            0x2744,
+            0x2747,
+            0x2763...0x2764,
+            0x27A1,
+            0x2934...0x2935,
+            0x2B05...0x2B07,
+            0x3030,
+            0x303D,
+            0x3297,
+            0x3299,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Characters that occupy two terminal columns (East Asian Wide, Fullwidth,
+    /// and Emoji_Presentation codepoints per Unicode / wcwidth).
+    pub fn isWide(cp: u21) bool {
+        if (cp < 0x1100) return false;
+        return switch (cp) {
+            0x1100...0x115F, // Hangul Jamo init. consonants
+            0x231A...0x231B, // ⌚ ⌛
+            0x2329...0x232A, // 〈 〉
+            0x23E9...0x23EC,
+            0x23F0,
+            0x23F3, // ⏩..⏬ ⏰ ⏳
+            0x25FD...0x25FE, // ◽ ◾
+            0x2614...0x2615, // ☔ ☕
+            0x2648...0x2653, // zodiac
+            0x267F,
+            0x2693,
+            0x26A1, // ♿ ⚓ ⚡
+            0x26AA...0x26AB, // ⚪ ⚫
+            0x26BD...0x26BE, // ⚽ ⚾
+            0x26C4...0x26C5, // ⛄ ⛅
+            0x26CE,
+            0x26D4,
+            0x26EA, // ⛎ ⛔ ⛪
+            0x26F2...0x26F3,
+            0x26F5,
+            0x26FA,
+            0x26FD, // ⛲ ⛳ ⛵ ⛺ ⛽
+            0x2705,
+            0x270A...0x270B,
+            0x2728, // ✅ ✊ ✋ ✨
+            0x274C,
+            0x274E,
+            0x2753...0x2755,
+            0x2757, // ❌ ❎ ❓..❕ ❗
+            0x2795...0x2797,
+            0x27B0,
+            0x27BF, // ➕..➗ ➰ ➿
+            0x2B1B...0x2B1C,
+            0x2B50,
+            0x2B55, // ⬛ ⬜ ⭐ ⭕
+            0x2E80...0x303E, // CJK Radicals .. Ideographic Space
+            0x3041...0x33FF, // Hiragana, Katakana, CJK Compatibility
+            0x3400...0x4DBF, // CJK Extension A
+            0x4E00...0xA4CF, // CJK Unified Ideographs + Yi
+            0xA960...0xA97C, // Hangul Jamo Extended-A
+            0xAC00...0xD7A3, // Hangul Syllables
+            0xF900...0xFAFF, // CJK Compatibility Ideographs
+            0xFE10...0xFE19, // Vertical forms
+            0xFE30...0xFE6B, // CJK Compatibility Forms
+            0xFF01...0xFF60, // Fullwidth ASCII variants
+            0xFFE0...0xFFE6, // Fullwidth symbol variants
+            0x1F004,
+            0x1F0CF, // 🀄 🃏
+            0x1F18E,
+            0x1F191...0x1F19A, // 🆎 🆑..🆚
+            0x1F1E6...0x1F1FF, // Regional indicator flags
+            0x1F200...0x1F251, // Enclosed Ideographic Supplement
+            0x1F300...0x1F64F, // Misc Symbols & Pictographs, Emoticons
+            0x1F680...0x1F6FF, // Transport & Map
+            0x1F7E0...0x1F7EB, // Coloured geometric circles/squares
+            0x1F900...0x1F9FF, // Supplemental Symbols & Pictographs
+            0x1FA70...0x1FAFF, // Symbols & Pictographs Extended-A
+            0x20000...0x3FFFD, // CJK Extensions B..I
+            => true,
+            else => false,
+        };
+    }
+
     /// Codepoints that modify the character before them instead of taking a
     /// cell: emoji presentation selectors (the U+FE0F in "✔️"), joiners, skin
     /// tones, tag sequences and combining marks. Given a cell each, they would
-    /// draw as replacement boxes.
+    /// draw as replacement boxes or desync line wrapping.
     fn zeroWidth(cp: u21) bool {
         return switch (cp) {
+            0x00AD, // soft hyphen
             0x0300...0x036F, // combining diacritics
+            0x0483...0x0489, // Cyrillic combining marks
+            0x0591...0x05BD,
+            0x05BF,
+            0x05C1...0x05C2,
+            0x05C4...0x05C5,
+            0x05C7, // Hebrew marks
+            0x0610...0x061A,
+            0x064B...0x065F,
+            0x0670, // Arabic marks
+            0x1160...0x11FF, // Hangul Jamo medial/final
+            0x1AB0...0x1AFF, // Combining Diacritical Marks Extended
+            0x1DC0...0x1DFF, // Combining Diacritical Marks Supplement
             0x200B...0x200F, // zero-width space, joiners, direction marks
-            0x2060...0x2064, // word joiner, invisible operators
+            0x202A...0x202E, // bidi embedding/override
+            0x2060...0x206F, // word joiner, invisible operators, bidi isolates
             0x20D0...0x20FF, // combining marks for symbols (keycap U+20E3)
             0xFE00...0xFE0F, // variation selectors
+            0xFE20...0xFE2F, // combining half marks
             0xFEFF, // byte order mark
             0x1F3FB...0x1F3FF, // emoji skin tones
             0xE0000...0xE007F, // tags (subdivision flags)
@@ -849,9 +1188,16 @@ pub const Terminal = struct {
                 const from = self.idx(self.cursor_row, 0);
                 self.eraseRange(from, from + self.cursor_col + 1);
             },
-            2, 3 => {
+            2 => {
                 self.eraseRange(0, self.cells.len);
                 @memset(self.wrapped, false);
+            },
+            3 => {
+                self.eraseRange(0, self.cells.len);
+                @memset(self.wrapped, false);
+                self.sb_len = 0;
+                self.sb_head = 0;
+                self.view_offset = 0;
             },
             else => {},
         }
@@ -953,6 +1299,11 @@ pub const Terminal = struct {
         self.bracketed_paste = false;
         self.mouse = .{};
         self.wrap_pending = false;
+        self.auto_wrap = true;
+        self.sync_output = false;
+        self.last_ch = 0;
+        self.in_zwj = false;
+        self.reply_len = 0;
         self.scroll_top = 0;
         self.scroll_bot = self.rows - 1;
         self.saved = .{};
@@ -1028,9 +1379,13 @@ pub const Terminal = struct {
 
     // -- colour resolution -------------------------------------------------
 
-    /// Resolves a cell's colours against `th`, applying inverse and dim.
+    /// Resolves a cell's colours against `th`, applying bold-bright, inverse and dim.
     pub fn resolve(cell: Cell, th: *const theme.Theme) struct { fg: u32, bg: u32 } {
-        var fg = resolveColor(cell.fg, th, th.fg);
+        const fg_color: Color = if (cell.attrs.bold) switch (cell.fg) {
+            .indexed => |i| if (i < 8) .{ .indexed = i + 8 } else cell.fg,
+            else => cell.fg,
+        } else cell.fg;
+        var fg = resolveColor(fg_color, th, th.fg);
         var bg = resolveColor(cell.bg, th, th.bg);
         if (cell.attrs.inverse) std.mem.swap(u32, &fg, &bg);
         if (cell.attrs.hidden) fg = bg;
@@ -1128,8 +1483,10 @@ pub const Terminal = struct {
             },
             0x0E, 0x0F => {}, // shift out / shift in: charsets are not tracked
             0x1B => {
+                // Do not snap scrollback to bottom on output ESC bytes: users
+                // scrolled up to read history should stay put while background
+                // commands or TUIs emit ANSI sequences.
                 self.state = .esc;
-                self.scrollToBottom();
             },
             0x7F => {}, // DEL is ignored, as on a real terminal
             else => {
@@ -1153,9 +1510,11 @@ pub const Terminal = struct {
         switch (byte) {
             '[' => {
                 self.params = @splat(0);
+                self.param_sep = @splat(0);
                 self.param_count = 0;
                 self.param_active = false;
                 self.csi_private = 0;
+                self.csi_intermediate = 0;
                 self.state = .csi;
             },
             ']' => {
@@ -1214,16 +1573,18 @@ pub const Terminal = struct {
                     p.* = std.math.add(u32, p.*, byte - '0') catch std.math.maxInt(u32);
                 }
             },
-            ';' => {
+            ';', ':' => {
                 if (!self.param_active and self.param_count < MAX_PARAMS) {
                     self.params[self.param_count] = 0;
                     self.param_count += 1;
                 }
+                if (self.param_count < MAX_PARAMS) {
+                    self.param_sep[self.param_count] = byte;
+                }
                 self.param_active = false;
             },
             '?', '>', '<', '=' => self.csi_private = byte,
-            // Intermediate bytes (space through '/') carry no meaning here.
-            0x20...0x2F => {},
+            0x20...0x2F => self.csi_intermediate = byte,
             0x40...0x7E => {
                 self.dispatchCsi(byte);
                 self.state = .ground;
@@ -1245,6 +1606,10 @@ pub const Terminal = struct {
     }
 
     fn dispatchCsi(self: *Terminal, final: u8) void {
+        // Ignore sequences carrying intermediate bytes (e.g. DECSCUSR `CSI 2 SP q`,
+        // DECSTR `CSI ! p`) rather than misdispatching them as plain CSI commands.
+        if (self.csi_intermediate != 0) return;
+
         if (self.csi_private == '?') {
             switch (final) {
                 'h' => self.setPrivateMode(true),
@@ -1260,18 +1625,9 @@ pub const Terminal = struct {
         // character pays it by starting the row below. Only sequences that
         // move the cursor, or rewrite the line it is sitting on, cancel that
         // debt -- setting a colour does not.
-        //
-        // Clearing it for every sequence meant an attribute change mid-line
-        // silently cancelled the wrap, so the character that should have begun
-        // the next row was written over the last column instead: one character
-        // lost and every column after it out by one. A shell that colours its
-        // suggestion a character at a time, which is the common case, walked
-        // the whole line out of step that way -- and then redrew it from a
-        // position the terminal did not agree with, leaving the wreckage the
-        // screenshot showed.
         switch (final) {
             // Neither moves the cursor, so neither touches the wrap.
-            'm', 's' => {},
+            'm', 's', 'n', 'c', 'b' => {},
             else => self.wrap_pending = false,
         }
 
@@ -1301,6 +1657,27 @@ pub const Terminal = struct {
             'P' => self.deleteChars(self.param(0, 1)),
             'X' => self.eraseChars(self.param(0, 1)),
             '@' => self.insertChars(self.param(0, 1)),
+            'b' => { // REP: repeat preceding graphic character (used by ncurses/terminfo)
+                if (self.last_ch >= 0x20) {
+                    const count = @min(self.param(0, 1), self.cols * self.rows);
+                    for (0..count) |_| self.putChar(self.last_ch);
+                }
+            },
+            'c' => { // DA1: Primary Device Attributes (VT220 + ANSI colour)
+                if (self.paramRaw(0, 0) == 0) self.queueReply("\x1b[?62;22c");
+            },
+            'n' => switch (self.paramRaw(0, 0)) {
+                5 => self.queueReply("\x1b[0n"), // DSR: terminal OK
+                6 => { // CPR: Cursor Position Report (1-based)
+                    var tmp: [32]u8 = undefined;
+                    const s = std.mem.print(&tmp, "\x1b[{d};{d}R", .{
+                        self.cursor_row + 1,
+                        self.cursor_col + 1,
+                    }) catch "";
+                    self.queueReply(s);
+                },
+                else => {},
+            },
             // Clamped to the height: scrolling a region by more lines than it
             // holds leaves it blank, and every further turn only pushes one
             // more blank line into the history. Taken literally, an absurd
@@ -1315,7 +1692,8 @@ pub const Terminal = struct {
                 if (top < bot and bot < self.rows) {
                     self.scroll_top = top;
                     self.scroll_bot = bot;
-                    self.cursor_row = top;
+                    // Per VT100/xterm spec, DECSTBM homes the cursor to (0, 0).
+                    self.cursor_row = 0;
                     self.cursor_col = 0;
                 }
             },
@@ -1326,15 +1704,33 @@ pub const Terminal = struct {
         self.dirty = true;
     }
 
+    fn queueReply(self: *Terminal, bytes: []const u8) void {
+        const room = self.reply_buf.len - self.reply_len;
+        if (bytes.len > room) return;
+        @memcpy(self.reply_buf[self.reply_len..][0..bytes.len], bytes);
+        self.reply_len += bytes.len;
+    }
+
+    /// Drains any pending terminal-to-host response bytes (e.g. CPR `\x1b[row;colR`).
+    pub fn takeReply(self: *Terminal, out: *[64]u8) []const u8 {
+        const n = self.reply_len;
+        if (n == 0) return out[0..0];
+        @memcpy(out[0..n], self.reply_buf[0..n]);
+        self.reply_len = 0;
+        return out[0..n];
+    }
+
     fn setPrivateMode(self: *Terminal, on: bool) void {
         for (self.params[0..self.param_count]) |mode| {
             switch (mode) {
+                7 => self.auto_wrap = on, // DECAWM
                 25 => self.cursor_visible = on, // DECTCEM
                 1000 => self.mouse.buttons = on,
                 1002 => self.mouse.drag = on,
                 1003 => self.mouse.any_motion = on,
                 1006 => self.mouse.sgr = on,
                 2004 => self.bracketed_paste = on,
+                2026 => self.sync_output = on, // Synchronized Output (agy, Ink, etc.)
                 1049, 1047, 47 => if (on) self.enterAltScreen() else self.leaveAltScreen(),
                 else => {},
             }
@@ -1349,6 +1745,7 @@ pub const Terminal = struct {
             .fg = self.fg,
             .bg = self.bg,
             .attrs = self.attrs,
+            .auto_wrap = self.auto_wrap,
         };
     }
 
@@ -1358,7 +1755,14 @@ pub const Terminal = struct {
         self.fg = self.saved.fg;
         self.bg = self.saved.bg;
         self.attrs = self.saved.attrs;
+        self.auto_wrap = self.saved.auto_wrap;
         self.wrap_pending = false;
+    }
+
+    fn skipSubparams(self: *const Terminal, i: *usize) void {
+        while (i.* + 1 < self.param_count and self.param_sep[i.* + 1] == ':') {
+            i.* += 1;
+        }
     }
 
     fn applySgr(self: *Terminal) void {
@@ -1373,7 +1777,15 @@ pub const Terminal = struct {
                 1 => self.attrs.bold = true,
                 2 => self.attrs.dim = true,
                 3 => self.attrs.italic = true,
-                4 => self.attrs.underline = true,
+                4 => {
+                    // `4` or `4:1..5` enables underline; `4:0` disables it.
+                    if (i + 1 < self.param_count and self.param_sep[i + 1] == ':') {
+                        self.attrs.underline = self.params[i + 1] != 0;
+                        self.skipSubparams(&i);
+                    } else {
+                        self.attrs.underline = true;
+                    }
+                },
                 7 => self.attrs.inverse = true,
                 8 => self.attrs.hidden = true,
                 9 => self.attrs.strike = true,
@@ -1392,16 +1804,46 @@ pub const Terminal = struct {
                 40...47 => self.bg = .{ .indexed = @intCast(self.params[i] - 40) },
                 48 => self.bg = self.extendedColor(&i) orelse self.bg,
                 49 => self.bg = .default,
+                58 => _ = self.extendedColor(&i), // underline colour: consume cleanly
                 90...97 => self.fg = .{ .indexed = @intCast(self.params[i] - 90 + 8) },
                 100...107 => self.bg = .{ .indexed = @intCast(self.params[i] - 100 + 8) },
-                else => {},
+                else => self.skipSubparams(&i),
             }
         }
     }
 
-    /// Consumes the tail of `38;…` / `48;…`, advancing `i` past what it uses.
+    /// Consumes the tail of `38;…` / `38:…` / `48;…` / `48:…`, advancing `i`
+    /// past what it uses. Handles both semicolon (`38;2;R;G;B`) and ITU T.416
+    /// colon (`38:2::R:G:B`, `38:2:R:G:B`, `38:5:N`) forms.
     fn extendedColor(self: *const Terminal, i: *usize) ?Color {
         if (i.* + 1 >= self.param_count) return null;
+        if (self.param_sep[i.* + 1] == ':') {
+            const start = i.* + 1;
+            var end = start;
+            while (end + 1 < self.param_count and self.param_sep[end + 1] == ':') end += 1;
+            const sub = self.params[start .. end + 1];
+            i.* = end;
+            if (sub.len >= 2 and sub[0] == 5) {
+                return .{ .indexed = @intCast(@min(sub[1], 255)) };
+            }
+            if (sub.len >= 5 and sub[0] == 2) {
+                // `38:2:<colorspace>:R:G:B`
+                return .{ .rgb = .{
+                    @intCast(@min(sub[2], 255)),
+                    @intCast(@min(sub[3], 255)),
+                    @intCast(@min(sub[4], 255)),
+                } };
+            }
+            if (sub.len == 4 and sub[0] == 2) {
+                // Short form `38:2:R:G:B`
+                return .{ .rgb = .{
+                    @intCast(@min(sub[1], 255)),
+                    @intCast(@min(sub[2], 255)),
+                    @intCast(@min(sub[3], 255)),
+                } };
+            }
+            return null;
+        }
         switch (self.params[i.* + 1]) {
             2 => { // 38;2;R;G;B
                 if (i.* + 4 >= self.param_count) {
@@ -1652,14 +2094,19 @@ pub fn selectedText(t: *const Terminal, sel: Selection, buf: []u8) []const u8 {
         var col = from;
         while (col < to) : (col += 1) {
             const cp = cells[col].ch;
+            // Skip continuation spacer cells belonging to a double-width character.
+            if (cp == 0) continue;
             const len = std.unicode.utf8CodepointSequenceLength(cp) catch 1;
             if (n + len > buf.len) return buf[0..n];
             n += std.unicode.utf8Encode(cp, buf[n..]) catch break;
         }
-        while (n > line_start and buf[n - 1] == ' ') n -= 1;
-        line_start = n;
+        const soft_wrapped = row != r.end.row and to == t.cols and t.srcWrapped(row);
+        if (!soft_wrapped) {
+            while (n > line_start and buf[n - 1] == ' ') n -= 1;
+            line_start = n;
+        }
 
-        if (row != r.end.row) {
+        if (row != r.end.row and !soft_wrapped) {
             if (n == buf.len) return buf[0..n];
             buf[n] = '\n';
             n += 1;
@@ -1768,6 +2215,7 @@ fn rowText(t: *const Terminal, row: u32, buf: []u8) []const u8 {
     var n: usize = 0;
     for (0..t.cols) |c| {
         const cp = t.cellAt(row, @intCast(c)).ch;
+        if (cp == 0) continue;
         n += std.unicode.utf8Encode(cp, buf[n..]) catch 0;
     }
     return std.mem.trimEnd(u8, buf[0..n], " ");
@@ -1776,7 +2224,10 @@ fn rowText(t: *const Terminal, row: u32, buf: []u8) []const u8 {
 /// The text of an arbitrary row slice, trailing blanks trimmed.
 fn sliceText(row: []const Cell, buf: []u8) []const u8 {
     var n: usize = 0;
-    for (row) |cell| n += std.unicode.utf8Encode(cell.ch, buf[n..]) catch 0;
+    for (row) |cell| {
+        if (cell.ch == 0) continue;
+        n += std.unicode.utf8Encode(cell.ch, buf[n..]) catch 0;
+    }
     return std.mem.trimEnd(u8, buf[0..n], " ");
 }
 
@@ -2433,6 +2884,11 @@ test "colours resolve against the active theme" {
     const plain = Cell.blank;
     try testing.expectEqual(theme.dark.bg, Terminal.resolve(plain, &theme.dark).bg);
     try testing.expectEqual(theme.light.bg, Terminal.resolve(plain, &theme.light).bg);
+
+    // Bold promotes basic ANSI 0-7 to bright 8-15, matching Tabby / xterm.
+    t.write("\x1b[1;31mB");
+    const bold_cell = t.cellAt(0, 1);
+    try testing.expectEqual(theme.dark.ansi[9], Terminal.resolve(bold_cell, &theme.dark).fg);
 }
 
 test "inverse swaps foreground and background at resolve time" {
@@ -3416,10 +3872,94 @@ test "text is selectable on the alternate screen" {
     try testing.expectEqualStrings("hello\nworld", selectedText(&t, sel, &buf));
 }
 
-test "emoji selectors, joiners and skin tones take no cell" {
-    var t = try testTerm(8, 1);
+test "emoji width, variation selectors, skin tones and ZWJ sequences align columns" {
+    var t = try testTerm(12, 2);
     defer t.deinit();
-    t.write("\u{2714}\u{FE0F}a\u{1F44D}\u{1F3FD}b\u{1F468}\u{200D}\u{1F4BB}");
+    // ✔️ (2) + a (1) + 👍🏽 (2) + b (1) + 👨‍💻 (2) = 8 columns total.
+    t.write("\u{2714}\u{FE0F}a\u{1F44D}\u{1F3FD}b\u{1F468}\u{200D}\u{1F4BB}!");
+    try testing.expectEqual(@as(u32, 9), t.cursor_col);
+    try testing.expect(t.cellAt(0, 0).attrs.wide);
+    try testing.expectEqual(@as(u21, 0), t.cellAt(0, 1).ch);
+    try testing.expectEqual(@as(u21, 'a'), t.cellAt(0, 2).ch);
+    try testing.expect(t.cellAt(0, 3).attrs.wide);
+    try testing.expectEqual(@as(u21, 'b'), t.cellAt(0, 5).ch);
+    try testing.expect(t.cellAt(0, 6).attrs.wide);
+    try testing.expectEqual(@as(u21, '!'), t.cellAt(0, 8).ch);
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("\u{2714}a\u{1F44D}b\u{1F468}\u{1F4BB}", rowText(&t, 0, &buf));
+    try testing.expectEqualStrings("\u{2714}a\u{1F44D}b\u{1F468}!", rowText(&t, 0, &buf));
+}
+
+test "wide character at last column wraps whole onto the next row" {
+    var t = try testTerm(5, 2);
+    defer t.deinit();
+    t.write("abcd\u{1F680}x");
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("abcd", rowText(&t, 0, &buf));
+    try testing.expectEqualStrings("\u{1F680}x", rowText(&t, 1, &buf));
+    try testing.expect(t.wrapped[0]);
+    try testing.expectEqual(@as(u32, 3), t.cursor_col);
+}
+
+test "colon-separated SGR sequences parse without printing garbage" {
+    var t = try testTerm(20, 2);
+    defer t.deinit();
+    t.write("\x1b[4:3;38:2::255:128:0;58:2::1:2:3mhi\x1b[4:0m!");
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("hi!", rowText(&t, 0, &buf));
+    const h = t.cellAt(0, 0);
+    try testing.expect(h.attrs.underline);
+    try testing.expect(h.fg.eql(Color.fromRgb(0xFF8000)));
+    try testing.expect(!t.cellAt(0, 2).attrs.underline);
+}
+
+test "DECAWM (?7l) disables auto-wrap at the right margin" {
+    var t = try testTerm(4, 2);
+    defer t.deinit();
+    t.write("\x1b[?7labcdef");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("abcf", rowText(&t, 0, &buf));
+    try testing.expectEqualStrings("", rowText(&t, 1, &buf));
+    try testing.expectEqual(@as(u32, 0), t.cursor_row);
+}
+
+test "synchronized output (?2026), REP (CSI b) and CPR (CSI 6n) work" {
+    var t = try testTerm(10, 4);
+    defer t.deinit();
+    t.write("\x1b[?2026hA\x1b[3b\x1b[2;5H\x1b[6n\x1b[?2026l");
+    try testing.expect(!t.sync_output);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("AAAA", rowText(&t, 0, &buf));
+    var reply: [64]u8 = undefined;
+    try testing.expectEqualStrings("\x1b[2;5R", t.takeReply(&reply));
+}
+
+test "resizing on the alternate screen preserves the primary screen contents" {
+    var t = try testTerm(10, 3);
+    defer t.deinit();
+    t.write("saved\r\nline2");
+    t.write("\x1b[?1049h");
+    try t.resize(12, 4);
+    t.write("\x1b[?1049l");
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("saved", rowText(&t, 0, &buf));
+    try testing.expectEqualStrings("line2", rowText(&t, 1, &buf));
+}
+
+test "soft-wrapped lines copy without inserting artificial newlines" {
+    var t = try testTerm(5, 3);
+    defer t.deinit();
+    t.write("abcdefgh");
+    const sel = Selection{ .anchor_row = 0, .anchor_col = 0, .head_row = 1, .head_col = 3, .active = true };
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("abcdefgh", selectedText(&t, sel, &buf));
+}
+
+test "output escape sequences do not yank a scrolled-back viewport to the bottom" {
+    var t = try testTerm(8, 2);
+    defer t.deinit();
+    t.write("1\r\n2\r\n3\r\n4");
+    t.scrollView(2);
+    try testing.expectEqual(@as(u32, 2), t.view_offset);
+    t.write("\x1b[32mhi\x1b[0m");
+    try testing.expectEqual(@as(u32, 2), t.view_offset);
 }

@@ -3,20 +3,21 @@
 // Emits two files, both committed so the build itself needs neither this tool
 // nor macOS:
 //   src/font.dat      raw 8-bit coverage, one byte per pixel
-//   src/font_data.zig metrics and the codepoint->glyph index table
+//   src/font_data.zig metrics, ligature table and codepoint->glyph index table
 //
-// Two cell sizes are baked. A glyph bitmap upscaled to a HiDPI backbuffer
-// looks like it was typed on a typewriter, so the 2x set is rasterized at its
-// own resolution rather than stretched from the 1x one.
+// Matches Tabby's macOS font rendering: JetBrains Mono Medium (500) for normal
+// text, ExtraBold (800) for bold, 14pt default, macOS CoreGraphics sRGB font
+// smoothing, and JetBrains Mono programming ligatures.
 //
-//   cc -O2 -o genfont tools/genfont.c -framework CoreText -framework CoreGraphics \
-//      -framework CoreFoundation && ./genfont
+//   cc -O2 -o /tmp/genfont tools/genfont.c -lm -framework CoreText \
+//      -framework CoreGraphics -framework CoreFoundation && /tmp/genfont
 //
 // Pass codepoints as arguments to dump them as ASCII art instead.
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,8 +33,8 @@
 #define LINE_EM    1.32
 
 static const char *face_name(int bit) {
-    return bit == W_REGULAR ? "JetBrainsMono-Regular"
-         : bit == W_BOLD    ? "JetBrainsMono-Bold"
+    return bit == W_REGULAR ? "JetBrainsMono-Medium"
+         : bit == W_BOLD    ? "JetBrainsMono-ExtraBold"
                             : "JetBrainsMono-Medium";
 }
 
@@ -43,23 +44,21 @@ static const char *weight_name(int bit) {
 
 // Point sizes the terminal can be set to, and the interface sizes that go with
 // them -- one step down, so tab labels read smaller than terminal text.
-// Each is baked at 1x and again at exactly double for HiDPI, because a bitmap
-// stretched onto a denser backbuffer loses the antialiasing that makes it
-// legible.
-static const int term_points[] = {11, 13, 16};
-static const int ui_points[] = {10, 11, 13};
+// Default is the middle entry (14pt), matching Tabby's default font size.
+static const int term_points[] = {12, 14, 16};
+static const int ui_points[] = {11, 12, 14};
 #define NTERM ((int)(sizeof(term_points) / sizeof(term_points[0])))
 #define NUI ((int)(sizeof(ui_points) / sizeof(ui_points[0])))
 #define NDENSITY 2
 
 typedef struct { int w, h, weights, points, density; } Cell;
 
-static int cell_w(int points) {
-    return (int)(ADVANCE_EM * points + 0.5);
+static int cell_w(int points, int density) {
+    return (int)(ADVANCE_EM * points * density + 0.5);
 }
 
-static int cell_h(int points) {
-    return (int)(LINE_EM * points + 0.5);
+static int cell_h(int points, int density) {
+    return (int)(LINE_EM * points * density + 0.5);
 }
 
 /// Every (cell, weight) section, in the order they are written.
@@ -67,11 +66,11 @@ static int buildCells(Cell *out) {
     int n = 0;
     for (int d = 1; d <= NDENSITY; d++) {
         for (int i = 0; i < NUI; i++) {
-            out[n++] = (Cell){cell_w(ui_points[i]) * d, cell_h(ui_points[i]) * d,
+            out[n++] = (Cell){cell_w(ui_points[i], d), cell_h(ui_points[i], d),
                               W_MEDIUM, ui_points[i], d};
         }
         for (int i = 0; i < NTERM; i++) {
-            out[n++] = (Cell){cell_w(term_points[i]) * d, cell_h(term_points[i]) * d,
+            out[n++] = (Cell){cell_w(term_points[i], d), cell_h(term_points[i], d),
                               W_REGULAR | W_BOLD, term_points[i], d};
         }
     }
@@ -112,15 +111,29 @@ static const Range ranges[] = {
 };
 static const int nranges = sizeof(ranges) / sizeof(ranges[0]);
 
-// Block elements are pure geometry, and Menlo's outlines do not line up with a
-// character cell (its full block leaves blank rows). Draw them by hand so
-// adjacent cells tile seamlessly.
+// Common JetBrains Mono programming ligatures (3-char checked before 2-char).
+// Each is shaped via CoreText and sliced into `strlen(seq)` cell-sized glyphs
+// appended to font.dat so the renderer draws them through the same glyph cache.
+static const char *const ligatures[] = {
+    // 3-character ligatures
+    "===", "!==", "==>", "<==", "<=>", "-->", "<--", "<->",
+    "...", "///", "###", "---", "~~~", "<<=", ">>=", "::=",
+    "<<<", ">>>", "=/=",
+    // 2-character ligatures
+    "->", "=>", "<-", "!=", "==", "<=", ">=", "::", ":=",
+    "&&", "||", "//", "/*", "*/", "++", "--", "<<", ">>",
+    "..", "|>", "<|", "??", "?.", "+=", "-=", "*=", "/=",
+    "**", "|=", "&=", "~=", "~~", "<>", "!!", "##", "~>",
+    "<~", "</", "/>",
+};
+static const int nligatures = sizeof(ligatures) / sizeof(ligatures[0]);
+
+// Block elements are pure geometry, and font outlines do not always line up
+// with a character cell. Draw them by hand so adjacent cells tile seamlessly.
 static int blockGlyph(unsigned int cp, int w, int h, unsigned char *out) {
     if (cp < 0x2580 || cp > 0x259F) return 0;
     memset(out, 0, (size_t)w * h);
 
-    // Proportional, not integer eighths: at 12 rows `h / 8` is 1, so eight of
-    // them cover two thirds of the cell instead of all of it.
     #define EIGHTH_H(n) ((h) * (n) / 8)
     #define EIGHTH_W(n) ((w) * (n) / 8)
     #define FILL(x0, y0, x1, y1)                                    \
@@ -140,8 +153,6 @@ static int blockGlyph(unsigned int cp, int w, int h, unsigned char *out) {
     }
     if (cp == 0x2590) { FILL(w / 2, 0, w, h); return 1; }
     if (cp >= 0x2591 && cp <= 0x2593) {          // 25% / 50% / 75% shade
-        // A flat coverage value beats a dither pattern now that the font is
-        // antialiased: it reads as an even tint at any cell size.
         unsigned char v = (cp == 0x2591) ? 64 : (cp == 0x2592) ? 128 : 191;
         memset(out, v, (size_t)w * h);
         return 1;
@@ -153,8 +164,6 @@ static int blockGlyph(unsigned int cp, int w, int h, unsigned char *out) {
         return 1;
     }
 
-    // 0x2596..0x259F: quadrants. Bit 0 = upper-left, 1 = upper-right,
-    // 2 = lower-left, 3 = lower-right.
     static const unsigned char quad[10] = {
         0x4, 0x8, 0x1, 0xD, 0x9, 0x7, 0xB, 0x2, 0x6, 0xE,
     };
@@ -169,10 +178,6 @@ static int blockGlyph(unsigned int cp, int w, int h, unsigned char *out) {
     return 1;
 }
 
-// Powerline separators must line up pixel-exactly with the cells either side
-// of them, which no fallback font can promise, so they are drawn here. The
-// rest of the Powerline set is simple enough to draw too, and Menlo has none
-// of it.
 static double edgeDistance(double px, double py, double ax, double ay,
                            double bx, double by) {
     double vx = bx - ax, vy = by - ay;
@@ -201,7 +206,6 @@ static int powerlineGlyph(unsigned int cp, int w, int h, unsigned char *out) {
     double stroke = w / 7.0;
     if (stroke < 1.0) stroke = 1.0;
 
-    // Separators: a solid or outlined triangle spanning the whole cell.
     double right[6] = {0, 0, 0, (double)h, (double)w, h / 2.0};
     double left[6] = {(double)w, 0, (double)w, (double)h, 0, h / 2.0};
     const double *tri = NULL;
@@ -222,8 +226,6 @@ static int powerlineGlyph(unsigned int cp, int w, int h, unsigned char *out) {
                         if (solid) {
                             if (insideTriangle(px, py, tri)) hits++;
                         } else {
-                            // The chevron is the two slanted edges only; the
-                            // vertical base belongs to the solid form.
                             double d1 = edgeDistance(px, py, tri[0], tri[1], tri[4], tri[5]);
                             double d2 = edgeDistance(px, py, tri[2], tri[3], tri[4], tri[5]);
                             if (d1 <= stroke / 2 || d2 <= stroke / 2) hits++;
@@ -236,8 +238,6 @@ static int powerlineGlyph(unsigned int cp, int w, int h, unsigned char *out) {
         return 1;
     }
 
-    // The locals here must not share names with BOX's loop variables, or a
-    // PLOT(_x, _y, ...) call initializes each one from itself.
     #define PLOT(xx, yy, val)                                                \
         do {                                                                 \
             int _px = (int)(xx), _py = (int)(yy);                            \
@@ -250,17 +250,17 @@ static int powerlineGlyph(unsigned int cp, int w, int h, unsigned char *out) {
             for (int _bx = (int)(x0); _bx < (int)(x1); _bx++)                \
                 PLOT(_bx, _by, 255)
 
-    double u = w / 8.0;   // one eighth of the cell, the drawing unit
+    double u = w / 8.0;
     double v = h / 16.0;
 
     if (cp == 0xE0A0) {           // git branch: a stem with a fork
         double t = u < 1 ? 1 : u;
-        BOX(2 * u, 4 * v, 2 * u + t, 12 * v);          // trunk
-        BOX(5 * u, 4 * v, 5 * u + t, 7 * v);           // branch stem
-        BOX(2 * u, 7 * v, 5 * u + t, 7 * v + t);       // crossbar
-        BOX(1.5 * u, 3 * v, 3 * u, 4 * v);             // top node
-        BOX(1.5 * u, 12 * v, 3 * u, 13 * v);           // bottom node
-        BOX(4.5 * u, 3 * v, 6 * u, 4 * v);             // branch node
+        BOX(2 * u, 4 * v, 2 * u + t, 12 * v);
+        BOX(5 * u, 4 * v, 5 * u + t, 7 * v);
+        BOX(2 * u, 7 * v, 5 * u + t, 7 * v + t);
+        BOX(1.5 * u, 3 * v, 3 * u, 4 * v);
+        BOX(1.5 * u, 12 * v, 3 * u, 13 * v);
+        BOX(4.5 * u, 3 * v, 6 * u, 4 * v);
         return 1;
     }
     if (cp == 0xE0A1) {           // line number: three stacked rules
@@ -272,24 +272,18 @@ static int powerlineGlyph(unsigned int cp, int w, int h, unsigned char *out) {
     }
     if (cp == 0xE0A2) {           // padlock: shackle over a body
         double t = u < 1 ? 1 : u;
-        BOX(2 * u, 8 * v, 6 * u, 13 * v);              // body
-        BOX(2.5 * u, 4 * v, 2.5 * u + t, 8 * v);       // left shackle post
-        BOX(5.5 * u - t, 4 * v, 5.5 * u, 8 * v);       // right shackle post
-        BOX(2.5 * u, 4 * v, 5.5 * u, 4 * v + t);       // shackle top
+        BOX(2 * u, 8 * v, 6 * u, 13 * v);
+        BOX(2.5 * u, 4 * v, 2.5 * u + t, 8 * v);
+        BOX(5.5 * u - t, 4 * v, 5.5 * u, 8 * v);
+        BOX(2.5 * u, 4 * v, 5.5 * u, 4 * v + t);
         return 1;
     }
     #undef PLOT
     #undef BOX
-    // Unassigned codepoints in the Powerline block: leave them blank rather
-    // than letting a fallback font put something arbitrary there.
     return 1;
 }
 
 /// Creates a font by PostScript name, refusing a substitute.
-///
-/// CoreText answers a name it cannot find with Helvetica rather than nothing,
-/// so a machine without JetBrains Mono installed would otherwise bake a
-/// proportional face into a monospaced terminal without a word of complaint.
 static CTFontRef makeFont(const char *name, double size) {
     CFStringRef n = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
     CTFontRef f = CTFontCreateWithName(n, size, NULL);
@@ -317,7 +311,7 @@ static CTFontRef makeFont(const char *name, double size) {
     return f;
 }
 
-/// The point size at which `font`'s advance width is exactly `target` pixels.
+/// The point size at which `font`'s advance width is `target` pixels.
 static double sizeForAdvance(const char *name, double target) {
     const double probe = 100.0;
     CTFontRef f = makeFont(name, probe);
@@ -331,10 +325,60 @@ static double sizeForAdvance(const char *name, double target) {
     return probe * target / adv.width;
 }
 
+/// Picks the natural `points * density` when its advance fits inside `w`,
+/// falling back to `sizeForAdvance` so wide glyphs never clip on the cell edge.
+static double fontSizeForCell(const char *name, int points, int density, int w) {
+    double natural = (double)(points * density);
+    double max_fit = sizeForAdvance(name, (double)w);
+    return natural <= max_fit ? natural : max_fit;
+}
+
+/// Measures the monospace advance width of `font` in pixels.
+static double fontAdvance(CTFontRef font) {
+    UniChar m = 'M';
+    CGGlyph g = 0;
+    CTFontGetGlyphsForCharacters(font, &m, &g, 1);
+    CGSize adv = {0, 0};
+    CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &g, &adv, 1);
+    return adv.width;
+}
+
+/// Creates an opaque sRGB bitmap context with macOS native font smoothing on.
+/// CoreGraphics only applies Apple font smoothing (stem thickening + sRGB AA,
+/// matching Chromium / Tabby on macOS) into an opaque RGB context.
+static CGContextRef createSmoothContext(unsigned char *rgba, int w, int h) {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba, w, h, 8, w * 4, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+
+    CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetAllowsFontSmoothing(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    return ctx;
+}
+
+static void extractLuma(const unsigned char *rgba, unsigned char *out, int count) {
+    for (int i = 0; i < count; i++) {
+        // BGRA in host (little-endian) byte order.
+        int b = rgba[i * 4 + 0];
+        int g = rgba[i * 4 + 1];
+        int r = rgba[i * 4 + 2];
+        out[i] = (unsigned char)((r * 77 + g * 150 + b * 29 + 128) >> 8);
+    }
+}
+
 /// Rasterizes one codepoint into `w`x`h` 8-bit coverage. Returns 0 when the
 /// face has no glyph for it.
 static int rasterize(CTFontRef font, unsigned int cp, int w, int h,
-                     double baseline, unsigned char *out) {
+                     double x_off, double baseline, unsigned char *out) {
     UniChar chars[2];
     CFIndex nchars = 1;
     if (cp < 0x10000) {
@@ -351,14 +395,10 @@ static int rasterize(CTFontRef font, unsigned int cp, int w, int h,
     double scale = 1.0, dx = 0.0, dy = 0.0;
 
     if (!CTFontGetGlyphsForCharacters(font, chars, glyphs, nchars) || glyphs[0] == 0) {
-        // Menlo covers no symbols beyond the basics; ask CoreText which
-        // installed face can draw this codepoint and fit its glyph to the cell.
         CFStringRef str = CFStringCreateWithCharacters(NULL, chars, nchars);
         owned = CTFontCreateForString(font, str, CFRangeMake(0, nchars));
         CFRelease(str);
         if (!owned) return 0;
-        // LastResort draws its own "no glyph" box, the very square this table
-        // exists to avoid; a blank cell is the more honest answer.
         CFStringRef ps = CTFontCopyPostScriptName(owned);
         int last_resort = CFStringCompare(ps, CFSTR("LastResort"), 0) == kCFCompareEqualTo;
         CFRelease(ps);
@@ -374,7 +414,6 @@ static int rasterize(CTFontRef font, unsigned int cp, int w, int h,
             CFRelease(owned);
             return 0;
         }
-        // Fit inside the cell with a small margin, then centre it.
         double margin = 0.88;
         double sx = w * margin / bounds.size.width;
         double sy = h * margin / bounds.size.height;
@@ -383,25 +422,21 @@ static int rasterize(CTFontRef font, unsigned int cp, int w, int h,
         dy = (h - bounds.size.height * scale) / 2.0 - bounds.origin.y * scale;
     }
 
-    memset(out, 0, (size_t)w * h);
-    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
-    // Scanlines are stored top-down even though the drawing origin is at the
-    // bottom left, so the buffer can be written straight out.
-    CGContextRef ctx = CGBitmapContextCreate(out, w, h, 8, w, gray, kCGImageAlphaNone);
-    CGColorSpaceRelease(gray);
-    if (!ctx) return 0;
-
-    CGContextSetGrayFillColor(ctx, 0.0, 1.0);
-    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
-    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-    CGContextSetShouldAntialias(ctx, true);
-    CGContextSetShouldSmoothFonts(ctx, false); // grayscale AA, not subpixel
-    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    unsigned char *rgba = calloc((size_t)w * h, 4);
+    if (!rgba) {
+        if (owned) CFRelease(owned);
+        return 0;
+    }
+    CGContextRef ctx = createSmoothContext(rgba, w, h);
+    if (!ctx) {
+        free(rgba);
+        if (owned) CFRelease(owned);
+        return 0;
+    }
 
     CGPoint pos;
     if (use == font) {
-        pos = CGPointMake(0.0, baseline);
+        pos = CGPointMake(x_off, baseline);
     } else {
         CGContextTranslateCTM(ctx, dx, dy);
         CGContextScaleCTM(ctx, scale, scale);
@@ -411,21 +446,63 @@ static int rasterize(CTFontRef font, unsigned int cp, int w, int h,
     CGContextRelease(ctx);
     if (owned) CFRelease(owned);
 
+    extractLuma(rgba, out, w * h);
+    free(rgba);
+
     for (int i = 0; i < w * h; i++) {
         if (out[i]) return 1;
     }
     return cp == 0x20;
 }
 
-/// Lifts thin antialiased stems so small text does not wash out to grey.
-static void boostContrast(unsigned char *p, int n) {
-    for (int i = 0; i < n; i++) {
-        double a = p[i] / 255.0;
-        // gamma < 1 brightens partial coverage without touching 0 or 255
-        a = pow(a, 0.72);
-        int v = (int)(a * 255.0 + 0.5);
-        p[i] = (unsigned char)(v > 255 ? 255 : v);
+/// Shapes a multi-character ligature via CoreText and slices the result into
+/// `len` consecutive `w`x`h` cell bitmaps written into `out_cells`.
+static void rasterizeLigature(CTFontRef font, const char *seq, int w, int h,
+                              double baseline, unsigned char *out_cells) {
+    int len = (int)strlen(seq);
+    int total_w = w * len;
+    unsigned char *rgba = calloc((size_t)total_w * h, 4);
+    unsigned char *luma = calloc((size_t)total_w * h, 1);
+    CGContextRef ctx = createSmoothContext(rgba, total_w, h);
+    if (ctx) {
+        CFStringRef s = CFStringCreateWithCString(NULL, seq, kCFStringEncodingUTF8);
+        int two = 2;
+        CFNumberRef lig = CFNumberCreate(NULL, kCFNumberIntType, &two);
+        const void *keys[] = {
+            kCTFontAttributeName,
+            kCTLigatureAttributeName,
+            kCTForegroundColorFromContextAttributeName,
+        };
+        const void *vals[] = { font, lig, kCFBooleanTrue };
+        CFDictionaryRef attrs = CFDictionaryCreate(
+            NULL, keys, vals, 3,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        CFAttributedStringRef astr = CFAttributedStringCreate(NULL, s, attrs);
+        CTLineRef line = CTLineCreateWithAttributedString(astr);
+
+        double line_w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+        double x_off = (total_w - line_w) / 2.0;
+        CGContextSetTextPosition(ctx, x_off, baseline);
+        CTLineDraw(line, ctx);
+
+        CFRelease(line);
+        CFRelease(astr);
+        CFRelease(attrs);
+        CFRelease(lig);
+        CFRelease(s);
+        CGContextRelease(ctx);
+        extractLuma(rgba, luma, total_w * h);
     }
+
+    for (int c = 0; c < len; c++) {
+        unsigned char *dst = out_cells + (size_t)c * w * h;
+        for (int y = 0; y < h; y++) {
+            memcpy(dst + (size_t)y * w, luma + (size_t)y * total_w + (size_t)c * w, (size_t)w);
+        }
+    }
+    free(luma);
+    free(rgba);
 }
 
 static void dump(unsigned char *g, int w, int h, unsigned int cp) {
@@ -440,24 +517,28 @@ static void dump(unsigned char *g, int w, int h, unsigned int cp) {
 }
 
 int main(int argc, char **argv) {
-    int total = 0;
-    for (int i = 0; i < nranges; i++) total += (int)(ranges[i].hi - ranges[i].lo + 1);
+    int range_glyphs = 0;
+    for (int i = 0; i < nranges; i++) range_glyphs += (int)(ranges[i].hi - ranges[i].lo + 1);
+    int lig_glyphs = 0;
+    for (int i = 0; i < nligatures; i++) lig_glyphs += (int)strlen(ligatures[i]);
+    const int total = range_glyphs + lig_glyphs;
 
     Cell cells[(NTERM + NUI) * NDENSITY];
     const int ncells = buildCells(cells);
 
     if (argc > 1) {
-        // Dump codepoints as ASCII art at the default terminal cell.
-        const int w = cell_w(term_points[1]), h = cell_h(term_points[1]);
+        const int pt = term_points[NTERM / 2];
+        const int w = cell_w(pt, 2), h = cell_h(pt, 2);
         const char *face = face_name(W_REGULAR);
-        CTFontRef f = makeFont(face, sizeForAdvance(face, w));
+        CTFontRef f = makeFont(face, fontSizeForCell(face, pt, 2, w));
+        const double x_off = (w - fontAdvance(f)) / 2.0;
         const double baseline = (h - (CTFontGetAscent(f) + CTFontGetDescent(f))) / 2.0 +
                                 CTFontGetDescent(f);
         unsigned char *g = malloc((size_t)w * h);
         for (int i = 1; i < argc; i++) {
             unsigned int cp = (unsigned int)strtol(argv[i], NULL, 0);
             if (!blockGlyph(cp, w, h, g) && !powerlineGlyph(cp, w, h, g)) {
-                if (rasterize(f, cp, w, h, baseline, g)) boostContrast(g, w * h);
+                rasterize(f, cp, w, h, x_off, baseline, g);
             }
             dump(g, w, h, cp);
         }
@@ -466,9 +547,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // Check every face is really installed before touching the output: the
-    // files are committed, and a run that dies half way through would leave a
-    // truncated font.dat behind.
     for (int bit = W_REGULAR; bit <= W_MEDIUM; bit <<= 1) {
         CFRelease(makeFont(face_name(bit), 100));
     }
@@ -483,13 +561,15 @@ int main(int argc, char **argv) {
     for (int c = 0; c < ncells; c++) {
         const int w = cells[c].w, h = cells[c].h;
         unsigned char *g = malloc((size_t)w * h);
+        unsigned char *lig_buf = malloc((size_t)w * h * 4);
 
         for (int bit = W_REGULAR; bit <= W_MEDIUM; bit <<= 1) {
             if (!(cells[c].weights & bit)) continue;
 
             const char *face = face_name(bit);
-            CTFontRef font = makeFont(face, sizeForAdvance(face, w));
+            CTFontRef font = makeFont(face, fontSizeForCell(face, cells[c].points, cells[c].density, w));
             if (!font) { fprintf(stderr, "%s not found\n", face); return 1; }
+            const double x_off = (w - fontAdvance(font)) / 2.0;
             const double baseline =
                 (h - (CTFontGetAscent(font) + CTFontGetDescent(font))) / 2.0 +
                 CTFontGetDescent(font);
@@ -501,12 +581,8 @@ int main(int argc, char **argv) {
             int missing = 0;
             for (int i = 0; i < nranges; i++) {
                 for (unsigned int cp = ranges[i].lo; cp <= ranges[i].hi; cp++) {
-                    // Separators and block elements are drawn rather than taken
-                    // from the face: only exact geometry tiles without a seam.
                     if (!blockGlyph(cp, w, h, g) && !powerlineGlyph(cp, w, h, g)) {
-                        if (rasterize(font, cp, w, h, baseline, g)) {
-                            boostContrast(g, w * h);
-                        } else {
+                        if (!rasterize(font, cp, w, h, x_off, baseline, g)) {
                             memset(g, 0, (size_t)w * h);
                             missing++;
                         }
@@ -515,11 +591,18 @@ int main(int argc, char **argv) {
                     offset += w * h;
                 }
             }
-            fprintf(stderr, "%2dpt@%dx %2dx%-2d %-8s: %d/%d blank\n",
+            for (int i = 0; i < nligatures; i++) {
+                int len = (int)strlen(ligatures[i]);
+                rasterizeLigature(font, ligatures[i], w, h, baseline, lig_buf);
+                fwrite(lig_buf, 1, (size_t)len * w * h, dat);
+                offset += (long)len * w * h;
+            }
+            fprintf(stderr, "%2dpt@%dx %2dx%-2d %-8s: %d/%d blank (+%d lig cells)\n",
                     cells[c].points, cells[c].density, w, h,
-                    weight_name(bit), missing, total);
+                    weight_name(bit), missing, range_glyphs, lig_glyphs);
             CFRelease(font);
         }
+        free(lig_buf);
         free(g);
     }
     fclose(dat);
@@ -536,9 +619,10 @@ int main(int argc, char **argv) {
     fprintf(out, "// ztabb's MIT licence.\n");
     fprintf(out, "// Glyph coverage lives in font.dat: %d glyphs per section,\n", total);
     fprintf(out, "// one byte per pixel, sections listed below.\n");
-    fprintf(out, "// Baked from JetBrains Mono.\n\n");
+    fprintf(out, "// Baked from JetBrains Mono (Medium 500 / ExtraBold 800, macOS smoothing).\n\n");
+    fprintf(out, "pub const range_glyph_count: usize = %d;\n", range_glyphs);
     fprintf(out, "pub const glyph_count: usize = %d;\n\n", total);
-    fprintf(out, "/// 0 = regular, 1 = bold, 2 = medium.\n");
+    fprintf(out, "/// 0 = regular (Medium 500), 1 = bold (ExtraBold 800), 2 = medium (UI 500).\n");
     fprintf(out, "pub const Section = struct {\n");
     fprintf(out, "    w: u32,\n    h: u32,\n    weight: u8,\n");
     fprintf(out, "    /// Point size this section was rasterized for, at 1x.\n");
@@ -567,6 +651,13 @@ int main(int argc, char **argv) {
         fprintf(out, "    .{ .lo = 0x%04X, .hi = 0x%04X, .base = %d },\n",
                 ranges[i].lo, ranges[i].hi, base);
         base += (int)(ranges[i].hi - ranges[i].lo + 1);
+    }
+    fprintf(out, "};\n\n");
+    fprintf(out, "pub const Ligature = struct { seq: []const u8, base: u16 };\n\n");
+    fprintf(out, "pub const ligatures = [_]Ligature{\n");
+    for (int i = 0; i < nligatures; i++) {
+        fprintf(out, "    .{ .seq = \"%s\", .base = %d },\n", ligatures[i], base);
+        base += (int)strlen(ligatures[i]);
     }
     fprintf(out, "};\n");
     fclose(out);

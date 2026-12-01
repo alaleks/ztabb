@@ -1,13 +1,12 @@
 //! The built-in typeface: JetBrains Mono, baked to antialiased coverage maps.
 //!
 //! Glyphs come from `tools/genfont.c` into `font.dat`, one byte of coverage per
-//! pixel. Each supported point size is baked at 1x and again at exactly double
-//! for HiDPI, because a bitmap stretched onto a denser backbuffer loses the
-//! antialiasing that makes small text legible.
+//! pixel, rasterized with macOS CoreGraphics sRGB font smoothing to match
+//! Tabby's rendering: Medium (500) for regular text, ExtraBold (800) for bold,
+//! 14pt default, plus JetBrains Mono programming ligatures.
 //!
 //! Interface text is baked separately in Medium, one point size below the
-//! terminal: tab labels want to read smaller than terminal text, and at that
-//! size Regular goes faint while Bold goes heavy.
+//! terminal, so tab labels and dialogs stay proportioned against the grid.
 
 const std = @import("std");
 const data = @import("font_data.zig");
@@ -15,7 +14,9 @@ const data = @import("font_data.zig");
 /// Raw coverage bytes, laid out section by section as `sections` lists them.
 const blob = @embedFile("font.dat");
 
+pub const range_glyph_count = data.range_glyph_count;
 pub const glyph_count = data.glyph_count;
+pub const ligatures = data.ligatures;
 
 pub const Weight = enum(u8) { regular, bold, medium };
 
@@ -115,11 +116,54 @@ fn resolveIndex(cp: u21) usize {
     return indexOf(cp) orelse indexOf(replacement).?;
 }
 
+/// Coverage bytes for a glyph by raw table index, row-major, `size.pixels()` long.
+pub fn glyphAt(idx: usize, size: Size) []const u8 {
+    const per_glyph = size.pixels();
+    const start = size.offset + idx * per_glyph;
+    return blob[start..][0..per_glyph];
+}
+
 /// Coverage bytes for one glyph, row-major, `size.pixels()` long.
 pub fn glyph(cp: u21, size: Size) []const u8 {
-    const per_glyph = size.pixels();
-    const start = size.offset + resolveIndex(cp) * per_glyph;
-    return blob[start..][0..per_glyph];
+    return glyphAt(resolveIndex(cp), size);
+}
+
+/// Fast ASCII first-character filter so non-punctuation cells skip ligature matching.
+const ligature_starts: [128]bool = blk: {
+    var table: [128]bool = @splat(false);
+    for (data.ligatures) |lig| {
+        table[lig.seq[0]] = true;
+    }
+    break :blk table;
+};
+
+pub const LigatureMatch = struct {
+    len: u32,
+    base: usize,
+};
+
+/// Matches a 3- or 2-character JetBrains Mono ligature starting at `(a, b, c)`.
+/// Returns the cell span and starting glyph index in `font.dat`, or null.
+pub fn matchLigature(a: u21, b: u21, c: ?u21) ?LigatureMatch {
+    if (a >= 128 or !ligature_starts[@intCast(a)] or b >= 128) return null;
+    const ca: u8 = @intCast(a);
+    const cb: u8 = @intCast(b);
+    if (c) |third| {
+        if (third < 128) {
+            const cc: u8 = @intCast(third);
+            for (data.ligatures) |lig| {
+                if (lig.seq.len == 3 and lig.seq[0] == ca and lig.seq[1] == cb and lig.seq[2] == cc) {
+                    return .{ .len = 3, .base = lig.base };
+                }
+            }
+        }
+    }
+    for (data.ligatures) |lig| {
+        if (lig.seq.len == 2 and lig.seq[0] == ca and lig.seq[1] == cb) {
+            return .{ .len = 2, .base = lig.base };
+        }
+    }
+    return null;
 }
 
 /// True when the glyph has no coverage at all — used to skip drawing entirely.
@@ -193,15 +237,37 @@ pub const max_glyph_pixels: usize = blk: {
     break :blk m;
 };
 
-/// Expands one glyph to white ARGB whose alpha carries the coverage, ready for
-/// `SDL_UpdateTexture`. Colour comes from a per-draw colour mod, so one texture
-/// serves every palette entry and both themes.
-pub fn expandGlyph(cp: u21, size: Size, out: []u32) void {
-    for (glyph(cp, size), out[0..size.pixels()]) |a, *px| {
+/// Subtle gamma adjustment for dark text on a light ground.
+///
+/// `font.dat` carries macOS CoreGraphics sRGB smoothing calibrated for light
+/// text on dark grounds; dark-on-light text in sRGB blending reads slightly
+/// heavier unless partial coverage is pulled down a touch.
+const light_gamma_lut: [256]u8 = blk: {
+    var lut: [256]u8 = undefined;
+    for (0..256) |i| {
+        const a = @as(f64, @floatFromInt(i)) / 255.0;
+        // Exact a^1.25 = a * a^(1/4), matching macOS CoreGraphics dark-on-light smoothing.
+        const v = a * @sqrt(@sqrt(a)) * 255.0 + 0.5;
+        lut[i] = @intFromFloat(std.math.clamp(v, 0.0, 255.0));
+    }
+    break :blk lut;
+};
+
+/// Expands one glyph by raw table index to white ARGB whose alpha carries the
+/// coverage, ready for `SDL_UpdateTexture`. Colour comes from a per-draw colour
+/// mod, so one texture serves every palette entry.
+pub fn expandGlyphIndex(idx: usize, size: Size, light: bool, out: []u32) void {
+    for (glyphAt(idx, size), out[0..size.pixels()]) |raw, *px| {
+        const a: u8 = if (light) light_gamma_lut[raw] else raw;
         // Straight (non-premultiplied) alpha over white, which is what
         // SDL_BLENDMODE_BLEND with a colour mod expects.
         px.* = (@as(u32, a) << 24) | 0x00FFFFFF;
     }
+}
+
+/// Expands one codepoint to white ARGB for a dark ground.
+pub fn expandGlyph(cp: u21, size: Size, out: []u32) void {
+    expandGlyphIndex(resolveIndex(cp), size, false, out);
 }
 
 /// Which glyphs of one section are resident in its texture, and where.
@@ -226,14 +292,20 @@ pub const Cache = struct {
         return .{ .size = size };
     }
 
-    /// Where `cp` lives in the texture, or null when it has nothing to draw.
-    pub fn slot(self: *Cache, cp: u21) ?Slot {
-        const idx = resolveIndex(cp);
+    /// Drops every resident slot so glyphs re-upload on next use (for example
+    /// after toggling between dark and light themes).
+    pub fn clear(self: *Cache) void {
+        @memset(&self.slot_of, unseen);
+        self.used = 0;
+    }
+
+    /// Where raw glyph `idx` lives in the texture, or null when it has nothing to draw.
+    pub fn slotIndex(self: *Cache, idx: usize) ?Slot {
         var s = self.slot_of[idx];
         if (s == blank) return null;
         const fresh = s == unseen;
         if (fresh) {
-            if (std.mem.allEqual(u8, glyph(cp, self.size), 0)) {
+            if (std.mem.allEqual(u8, glyphAt(idx, self.size), 0)) {
                 self.slot_of[idx] = blank;
                 return null;
             }
@@ -250,6 +322,11 @@ pub const Cache = struct {
             .y = (s / cache_cols) * self.size.h,
             .fresh = fresh,
         };
+    }
+
+    /// Where `cp` lives in the texture, or null when it has nothing to draw.
+    pub fn slot(self: *Cache, cp: u21) ?Slot {
+        return self.slotIndex(resolveIndex(cp));
     }
 };
 
@@ -305,33 +382,38 @@ test "every terminal size is baked in both weights at both densities" {
     }
 }
 
-test "the 2x set is exactly double the 1x set" {
-    // Anything else and the same point size would not line up between a
-    // built-in display and an external one.
+test "the 2x set tracks double the 1x set within a pixel" {
+    // True 2x rounding (e.g. 14pt -> 16.8px -> 17px vs 8px at 1x) stays within
+    // one pixel of 2x while letting Retina text sit at its exact point size.
     for (term_points) |points| {
         const one = termSize(points, 1, .regular);
         const two = termSize(points, 2, .regular);
-        try testing.expectEqual(one.w * 2, two.w);
-        try testing.expectEqual(one.h * 2, two.h);
+        try testing.expect(@abs(@as(i64, two.w) - @as(i64, one.w * 2)) <= 1);
+        try testing.expect(@abs(@as(i64, two.h) - @as(i64, one.h * 2)) <= 1);
     }
 }
 
 test "the cell follows the typeface's own proportions" {
     // JetBrains Mono: 0.60em advance, 1.32em from ascender to descender.
     for (term_points) |points| {
-        const sct = termSize(points, 1, .regular);
-        const w: f64 = @floatFromInt(sct.w);
-        const h: f64 = @floatFromInt(sct.h);
-        const pt: f64 = @floatFromInt(points);
-        try testing.expect(@abs(w - 0.60 * pt) <= 0.5);
-        try testing.expect(@abs(h - 1.32 * pt) <= 0.5);
+        for ([_]u32{ 1, 2 }) |density| {
+            const sct = termSize(points, density, .regular);
+            const w: f64 = @floatFromInt(sct.w);
+            const h: f64 = @floatFromInt(sct.h);
+            const pt: f64 = @floatFromInt(points * density);
+            try testing.expect(@abs(w - 0.60 * pt) <= 0.5);
+            try testing.expect(@abs(h - 1.32 * pt) <= 0.5);
+        }
     }
 }
 
-test "the default size gives the cell it always did" {
-    const sct = termSize(default_points, 1, .regular);
-    try testing.expectEqual(@as(u32, 13), default_points);
-    try testing.expectEqual(@as(u32, 8), sct.w);
+test "the default size matches Tabby's 14pt JetBrains Mono cell" {
+    const one = termSize(default_points, 1, .regular);
+    const two = termSize(default_points, 2, .regular);
+    try testing.expectEqual(@as(u32, 14), default_points);
+    try testing.expectEqual(@as(u32, 8), one.w);
+    try testing.expectEqual(@as(u32, 17), two.w);
+    try testing.expectEqual(@as(u32, 37), two.h);
 }
 
 test "interface text is a step smaller than the terminal, in medium" {
@@ -373,7 +455,7 @@ test "density is matched before size" {
     try testing.expectEqual(@as(u32, 2), sct.density);
 }
 
-test "ranges are sorted, disjoint and contiguously based" {
+test "ranges and ligatures are contiguously based" {
     var expected_base: usize = 0;
     var prev_hi: u21 = 0;
     for (data.ranges, 0..) |r, i| {
@@ -383,7 +465,26 @@ test "ranges are sorted, disjoint and contiguously based" {
         expected_base += r.hi - r.lo + 1;
         prev_hi = r.hi;
     }
+    try testing.expectEqual(range_glyph_count, expected_base);
+    for (data.ligatures) |lig| {
+        try testing.expect(lig.seq.len == 2 or lig.seq.len == 3);
+        try testing.expectEqual(expected_base, @as(usize, lig.base));
+        expected_base += lig.seq.len;
+    }
     try testing.expectEqual(glyph_count, expected_base);
+}
+
+test "programming ligatures match 3-char before 2-char and carry ink" {
+    const m3 = matchLigature('=', '=', '=').?;
+    try testing.expectEqual(@as(u32, 3), m3.len);
+    const m2 = matchLigature('-', '>', 'x').?;
+    try testing.expectEqual(@as(u32, 2), m2.len);
+    try testing.expect(matchLigature('a', 'b', 'c') == null);
+
+    const size = termSize(default_points, 2, .regular);
+    for (0..m2.len) |i| {
+        try testing.expect(!std.mem.allEqual(u8, glyphAt(m2.base + i, size), 0));
+    }
 }
 
 test "indexOf maps range boundaries exactly" {
@@ -574,7 +675,7 @@ test "the weights are ordered light to heavy" {
     }
 }
 
-test "medium sits between regular and bold" {
+test "bold ExtraBold is heavier than both terminal and UI Medium" {
     // Compared per pixel of cell, so the different cell sizes stay comparable.
     const ink = struct {
         fn f(size: Size) f64 {
@@ -588,7 +689,7 @@ test "medium sits between regular and bold" {
     const med = ink(uiSize(default_points, 2));
     const reg = ink(termSize(default_points, 2, .regular));
     const bld = ink(termSize(default_points, 2, .bold));
-    try testing.expect(med > reg);
+    try testing.expect(reg < bld);
     try testing.expect(med < bld);
 }
 
@@ -670,11 +771,25 @@ test "expandGlyph carries coverage in alpha over white" {
     for (glyph('A', size), px[0..size.pixels()]) |a, p| {
         try testing.expectEqual((@as(u32, a) << 24) | 0x00FFFFFF, p);
     }
+
+    // Light mode thins partial coverage slightly without touching 0 or 255.
+    var light_px: [max_glyph_pixels]u32 = undefined;
+    expandGlyphIndex(indexOf('a').?, size, true, &light_px);
+    var dark_sum: usize = 0;
+    var light_sum: usize = 0;
+    for (glyph('a', size), light_px[0..size.pixels()]) |a, lp| {
+        const la: u8 = @truncate(lp >> 24);
+        if (a == 0) try testing.expectEqual(@as(u8, 0), la);
+        if (a == 255) try testing.expectEqual(@as(u8, 255), la);
+        dark_sum += a;
+        light_sum += la;
+    }
+    try testing.expect(light_sum < dark_sum);
 }
 
 test "exact lookups find the sections the ladder promises" {
-    try testing.expect(exact(.regular, 8, 17) != null); // 13pt at 1x
-    try testing.expect(exact(.regular, 16, 34) != null); // 13pt at 2x
-    try testing.expect(exact(.bold, 16, 34) != null);
+    try testing.expect(exact(.regular, 8, 18) != null); // 14pt at 1x
+    try testing.expect(exact(.regular, 17, 37) != null); // 14pt at 2x
+    try testing.expect(exact(.bold, 17, 37) != null);
     try testing.expect(exact(.regular, 99, 99) == null);
 }

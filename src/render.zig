@@ -13,12 +13,12 @@ const highlight = @import("highlight");
 const icons = @import("icons");
 const tabs_mod = @import("tabs");
 const panes = @import("panes");
+const macos = @import("macos");
 
 pub const TAB_BAR_CELLS: u32 = 2;
-/// Breathing room around the terminal grid, in cells. Text hard against the
-/// window edge is tiring to read and hides the cursor at column zero.
-pub const PAD_X_CELLS: f32 = 0.75;
-pub const PAD_Y_CELLS: f32 = 0.5;
+/// Breathing room around the terminal grid, in cells, matching Tabby's inset.
+pub const PAD_X_CELLS: f32 = 1.0;
+pub const PAD_Y_CELLS: f32 = 0.55;
 /// Preferred width of a tab, in character cells.
 pub const TAB_WIDTH_CELLS: u32 = 22;
 /// Minimum tab width, including room for its close button.
@@ -113,6 +113,58 @@ pub const TabBar = struct {
     }
 };
 
+/// Lazy GPU cache for native full-color emoji (2-cell wide) and fallback
+/// Unicode glyphs (CJK, rare symbols) rasterized via CoreText on macOS.
+const DynamicCache = struct {
+    const COLS: u32 = 16;
+    const SLOTS: u16 = 256;
+    const TABLE: usize = 512;
+    const EMPTY: u32 = 0xFFFF_FFFF;
+
+    keys: [TABLE]u32 = @splat(EMPTY),
+    slots: [TABLE]u16 = @splat(0),
+    kinds: [TABLE]macos.RasterKind = @splat(.none),
+    used: u16 = 0,
+
+    const Lookup = struct {
+        slot: u16,
+        kind: macos.RasterKind,
+        fresh: bool,
+        table_idx: usize,
+    };
+
+    fn clear(self: *DynamicCache) void {
+        @memset(&self.keys, EMPTY);
+        self.used = 0;
+    }
+
+    fn keyFor(cp: u21, wide: bool) u32 {
+        return (@as(u32, @intFromBool(wide)) << 21) | cp;
+    }
+
+    fn lookup(self: *DynamicCache, cp: u21, wide: bool) Lookup {
+        const key = keyFor(cp, wide);
+        var idx: usize = (@as(usize, key) *% 2654435761) & (TABLE - 1);
+        while (true) : (idx = (idx + 1) & (TABLE - 1)) {
+            if (self.keys[idx] == key) {
+                return .{ .slot = self.slots[idx], .kind = self.kinds[idx], .fresh = false, .table_idx = idx };
+            }
+            if (self.keys[idx] == EMPTY) {
+                if (self.used == SLOTS) {
+                    self.clear();
+                    return self.lookup(cp, wide);
+                }
+                const s = self.used;
+                self.used += 1;
+                self.keys[idx] = key;
+                self.slots[idx] = s;
+                self.kinds[idx] = .none;
+                return .{ .slot = s, .kind = .none, .fresh = true, .table_idx = idx };
+            }
+        }
+    }
+};
+
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
     r: *sdl.Renderer,
@@ -123,12 +175,17 @@ pub const Renderer = struct {
     /// The point size and display density the atlases were baked for.
     points: u32,
     density: u32,
+    /// True when cached glyphs were expanded with the light-ground gamma curve.
+    light_glyphs: bool = false,
     /// Where the interface face's marks sit inside its cell.
     ui_ink: font.Ink = .{ .top = 0, .bottom = 0 },
     /// Which glyphs each texture holds so far, and which have nothing to draw.
     cache_regular: font.Cache,
     cache_bold: font.Cache,
     cache_ui: font.Cache,
+    /// Lazy texture for full-color emoji and native CoreText fallback glyphs.
+    wide_tex: ?*sdl.Texture = null,
+    wide_cache: DynamicCache = .{},
     /// Interface text: weight 500 at a smaller size, for tab labels and
     /// dialogs. Terminal text has to stay on the grid; chrome does not, and
     /// reads better a step down in size and a step up in weight.
@@ -167,10 +224,21 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(self: *Renderer) void {
+        if (self.wide_tex) |tex| sdl.destroyTexture(tex);
         sdl.destroyTexture(self.icon_strip);
         sdl.destroyTexture(self.ui);
         sdl.destroyTexture(self.bold);
         sdl.destroyTexture(self.regular);
+    }
+
+    fn resetWideCache(self: *Renderer, destroy_tex: bool) void {
+        self.wide_cache.clear();
+        if (destroy_tex) {
+            if (self.wide_tex) |tex| {
+                sdl.destroyTexture(tex);
+                self.wide_tex = null;
+            }
+        }
     }
 
     fn uploadUi(self: *Renderer, size: font.Size) !void {
@@ -254,14 +322,84 @@ pub const Renderer = struct {
         self.cache_bold = font.Cache.init(font.termSize(size.points, size.density, .bold));
     }
 
-    /// Where `cp` sits in `tex`, uploading it the first time it is drawn.
+    /// Switches glyph gamma calibration when toggling between dark and light themes.
+    pub fn setThemeKind(self: *Renderer, kind: theme.Kind) void {
+        const want_light = kind == .light;
+        if (want_light == self.light_glyphs) return;
+        self.light_glyphs = want_light;
+        self.cache_regular.clear();
+        self.cache_bold.clear();
+        self.cache_ui.clear();
+        self.resetWideCache(false);
+    }
+
+    /// Draws a wide (2-cell) emoji or fallback Unicode glyph using macOS native
+    /// CoreText rasterization, cached in `wide_tex`. Returns false when no
+    /// native glyph was drawn so the caller can fall back to `font.dat`.
+    fn drawDynamicGlyph(
+        self: *Renderer,
+        cp: u21,
+        wide: bool,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        fg: u32,
+    ) bool {
+        if (!macos.enabled) return false;
+        const slot_w: u32 = self.cellW() * 2;
+        const slot_h: u32 = self.cellH();
+        const glyph_w: u32 = if (wide) slot_w else self.cellW();
+        if (@as(usize, glyph_w) * slot_h > macos.MAX_RASTER_PIXELS) return false;
+
+        if (self.wide_tex == null) {
+            const tw: i32 = @intCast(DynamicCache.COLS * slot_w);
+            const th: i32 = @intCast((DynamicCache.SLOTS / DynamicCache.COLS) * slot_h);
+            self.wide_tex = sdl.createTexture(self.r, tw, th, true) catch return false;
+        }
+        const tex = self.wide_tex.?;
+        const hit = self.wide_cache.lookup(cp, wide);
+        var kind = hit.kind;
+        const sx: u32 = (@as(u32, hit.slot) % DynamicCache.COLS) * slot_w;
+        const sy: u32 = (@as(u32, hit.slot) / DynamicCache.COLS) * slot_h;
+
+        if (hit.fresh) {
+            var px: [macos.MAX_RASTER_PIXELS]u32 = undefined;
+            const font_px: f32 = @floatFromInt(self.points * self.density);
+            kind = macos.rasterizeGlyph(cp, glyph_w, slot_h, font_px, wide, self.light_glyphs, &px);
+            self.wide_cache.kinds[hit.table_idx] = kind;
+            if (kind != .none) {
+                const rect = sdl.Rect{
+                    .x = @intCast(sx),
+                    .y = @intCast(sy),
+                    .w = @intCast(glyph_w),
+                    .h = @intCast(slot_h),
+                };
+                sdl.updateTexture(tex, &rect, px[0 .. @as(usize, glyph_w) * slot_h], @intCast(glyph_w * 4));
+            }
+        }
+        if (kind == .none) return false;
+
+        const src = sdl.FRect{
+            .x = @floatFromInt(sx),
+            .y = @floatFromInt(sy),
+            .w = @floatFromInt(glyph_w),
+            .h = @floatFromInt(slot_h),
+        };
+        const dst = sdl.FRect{ .x = x, .y = y, .w = dst_w, .h = dst_h };
+        sdl.setTextureColorMod(tex, if (kind == .color) 0xFFFFFF else fg);
+        sdl.renderTexture(self.r, tex, &src, &dst);
+        return true;
+    }
+
+    /// Where raw glyph `idx` sits in `tex`, uploading it the first time it is drawn.
     /// Null when the glyph has nothing to draw.
-    fn glyphSrc(tex: *sdl.Texture, cache: *font.Cache, cp: u21) ?sdl.FRect {
-        const s = cache.slot(cp) orelse return null;
+    fn glyphIndexSrc(tex: *sdl.Texture, cache: *font.Cache, idx: usize, light: bool) ?sdl.FRect {
+        const s = cache.slotIndex(idx) orelse return null;
         const size = cache.size;
         if (s.fresh) {
             var px: [font.max_glyph_pixels]u32 = undefined;
-            font.expandGlyph(cp, size, &px);
+            font.expandGlyphIndex(idx, size, light, &px);
             const rect = sdl.Rect{ .x = @intCast(s.x), .y = @intCast(s.y), .w = @intCast(size.w), .h = @intCast(size.h) };
             sdl.updateTexture(tex, &rect, px[0..size.pixels()], @intCast(size.w * 4));
         }
@@ -271,6 +409,13 @@ pub const Renderer = struct {
             .w = @floatFromInt(size.w),
             .h = @floatFromInt(size.h),
         };
+    }
+
+    /// Where `cp` sits in `tex`, uploading it the first time it is drawn.
+    /// Null when the glyph has nothing to draw.
+    fn glyphSrc(tex: *sdl.Texture, cache: *font.Cache, cp: u21, light: bool) ?sdl.FRect {
+        const idx = font.indexOf(cp) orelse font.indexOf(font.replacement).?;
+        return glyphIndexSrc(tex, cache, idx, light);
     }
 
     /// Re-bakes the atlas when the cell size moves to a different glyph set,
@@ -293,6 +438,7 @@ pub const Renderer = struct {
         self.uploadAtlas(wanted) catch return;
         sdl.destroyTexture(old_regular);
         sdl.destroyTexture(old_bold);
+        self.resetWideCache(true);
     }
 
     fn refreshUi(self: *Renderer) void {
@@ -352,7 +498,7 @@ pub const Renderer = struct {
     fn drawGlyph(self: *Renderer, cp: u21, x: f32, y: f32, color: u32, bold: bool) void {
         if (cp == ' ' or cp == 0) return;
         const tex = if (bold) self.bold else self.regular;
-        const src = glyphSrc(tex, self.cacheFor(bold), cp) orelse return;
+        const src = glyphSrc(tex, self.cacheFor(bold), cp, self.light_glyphs) orelse return;
         const dst = sdl.FRect{
             .x = x,
             .y = y,
@@ -373,7 +519,7 @@ pub const Renderer = struct {
         var col: f32 = 0;
         while (it.nextCodepoint()) |cp| : (col += 1) {
             if (cp == ' ' or cp == 0) continue;
-            const src = glyphSrc(self.ui, &self.cache_ui, cp) orelse continue;
+            const src = glyphSrc(self.ui, &self.cache_ui, cp, self.light_glyphs) orelse continue;
             const dst = sdl.FRect{ .x = @round(x + col * cw), .y = @round(y), .w = cw, .h = ch };
             sdl.setTextureColorMod(self.ui, color);
             sdl.renderTexture(self.r, self.ui, &src, &dst);
@@ -423,33 +569,32 @@ pub const Renderer = struct {
         sdl.renderFillRect(self.r, &rect);
     }
 
-    /// A vertical gradient, drawn as one-pixel bands.
-    ///
-    /// SDL's fill takes a single colour, so the sweep is built from strips;
-    /// at tab-bar height that is a few dozen rectangles for the one focused
-    /// tab, which costs nothing next to the glyphs on screen.
-    fn fillVGradient(
-        self: *Renderer,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        top: u32,
-        bottom: u32,
-    ) void {
-        const bands: u32 = @intFromFloat(@max(1, @min(h, 64)));
-        const step = h / @as(f32, @floatFromInt(bands));
-        for (0..bands) |i| {
-            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(bands - 1 | 1));
-            self.fill(
-                x,
-                y + @as(f32, @floatFromInt(i)) * step,
-                w,
-                // Overlap by a hair so rounding cannot leave seams between bands.
-                step + 1,
-                theme.mix(bottom, top, t),
-            );
+    fn resolveCellFg(
+        cell: term.Cell,
+        col: u32,
+        row: u32,
+        th: *const theme.Theme,
+        hl: ?HighlightOverlay,
+    ) u32 {
+        if (hl) |o| {
+            if (o.row == row) {
+                if (o.colorAt(col)) |c| return c;
+            }
         }
+        return term.Terminal.resolve(cell, th).fg;
+    }
+
+    fn resolveCellBg(
+        cell: term.Cell,
+        abs_row: u32,
+        col: u32,
+        th: *const theme.Theme,
+        sel: ?term.Selection,
+    ) u32 {
+        if (sel) |sl| {
+            if (sl.contains(abs_row, col)) return th.selection;
+        }
+        return term.Terminal.resolve(cell, th).bg;
     }
 
     // -- terminal grid -----------------------------------------------------
@@ -524,23 +669,106 @@ pub const Renderer = struct {
 
             // Glyphs, batched by colour and weight: the colour mod is what
             // breaks SDL's batching, so it is set once per run rather than
-            // once per cell.
+            // once per cell. Adjacent punctuation matching a JetBrains Mono
+            // ligature renders through the same cache as per-cell slices.
             var bound_tex: ?*sdl.Texture = null;
             var bound_color: u32 = 0;
-            for (0..t.cols) |ci| {
-                const col: u32 = @intCast(ci);
+            const has_cursor = t.cursor_visible and t.view_offset == 0 and t.cursor_row == row;
+            var col: u32 = 0;
+            while (col < t.cols) {
                 const cell = cells[col];
-                if (cell.ch == ' ' or cell.ch == 0) continue;
+                if (cell.ch == ' ' or cell.ch == 0) {
+                    col += 1;
+                    continue;
+                }
                 const bold = cell.attrs.bold;
                 const tex = if (bold) self.bold else self.regular;
-                const src = glyphSrc(tex, self.cacheFor(bold), cell.ch) orelse continue;
+                const fg = resolveCellFg(cell, col, row, th, hl);
+                const x = left + @as(f32, @floatFromInt(col)) * cw;
 
-                var fg = term.Terminal.resolve(cell, th).fg;
-                if (hl) |o| {
-                    if (o.row == row) {
-                        if (o.colorAt(col)) |c| fg = c;
+                // Double-width characters (emoji, CJK) occupy two cells.
+                if (cell.attrs.wide) {
+                    const span_w: f32 = if (col + 1 < t.cols) cw * 2 else cw;
+                    if (!self.drawDynamicGlyph(cell.ch, true, x, y, span_w, ch, fg)) {
+                        if (glyphSrc(tex, self.cacheFor(bold), cell.ch, self.light_glyphs)) |src| {
+                            sdl.setTextureColorMod(tex, fg);
+                            const dst = sdl.FRect{
+                                .x = @round(x + (span_w - cw) / 2),
+                                .y = y,
+                                .w = cw,
+                                .h = ch,
+                            };
+                            sdl.renderTexture(self.r, tex, &src, &dst);
+                        }
+                    }
+                    bound_tex = null;
+                    if (cell.attrs.underline) self.fill(x, y + ch - self.hairline(), span_w, self.hairline(), fg);
+                    if (cell.attrs.strike) self.fill(x, y + ch / 2, span_w, self.hairline(), fg);
+                    col += 1;
+                    continue;
+                }
+
+                // Unmapped codepoints fall back to native CoreText on macOS before
+                // showing the replacement square.
+                if (font.indexOf(cell.ch) == null and self.drawDynamicGlyph(cell.ch, false, x, y, cw, ch, fg)) {
+                    bound_tex = null;
+                    if (cell.attrs.underline) self.fill(x, y + ch - self.hairline(), cw, self.hairline(), fg);
+                    if (cell.attrs.strike) self.fill(x, y + ch / 2, cw, self.hairline(), fg);
+                    col += 1;
+                    continue;
+                }
+
+                if (col + 1 < t.cols) {
+                    const next_ch = cells[col + 1].ch;
+                    const third_ch: ?u21 = if (col + 2 < t.cols) cells[col + 2].ch else null;
+                    if (font.matchLigature(cell.ch, next_ch, third_ch)) |lig| {
+                        const cell_bg = resolveCellBg(cells[col], abs_row, col, th, sel);
+                        var uniform = !has_cursor or t.cursor_col < col or t.cursor_col >= col + lig.len;
+                        if (uniform) {
+                            var k: u32 = 1;
+                            while (k < lig.len) : (k += 1) {
+                                const peer = cells[col + k];
+                                if (peer.attrs.bold != bold or
+                                    resolveCellFg(peer, col + k, row, th, hl) != fg or
+                                    resolveCellBg(peer, abs_row, col + k, th, sel) != cell_bg)
+                                {
+                                    uniform = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (uniform) {
+                            if (bound_tex != tex or bound_color != fg) {
+                                sdl.setTextureColorMod(tex, fg);
+                                bound_tex = tex;
+                                bound_color = fg;
+                            }
+                            var k: u32 = 0;
+                            while (k < lig.len) : (k += 1) {
+                                const lx = left + @as(f32, @floatFromInt(col + k)) * cw;
+                                if (glyphIndexSrc(tex, self.cacheFor(bold), lig.base + k, self.light_glyphs)) |src| {
+                                    self.queueGlyph(tex, &src, lx, y);
+                                }
+                                const peer = cells[col + k];
+                                if (peer.attrs.underline) {
+                                    self.fill(lx, y + ch - self.hairline(), cw, self.hairline(), fg);
+                                    bound_tex = null;
+                                }
+                                if (peer.attrs.strike) {
+                                    self.fill(lx, y + ch / 2, cw, self.hairline(), fg);
+                                    bound_tex = null;
+                                }
+                            }
+                            col += lig.len;
+                            continue;
+                        }
                     }
                 }
+
+                const src = glyphSrc(tex, self.cacheFor(bold), cell.ch, self.light_glyphs) orelse {
+                    col += 1;
+                    continue;
+                };
 
                 if (bound_tex != tex or bound_color != fg) {
                     sdl.setTextureColorMod(tex, fg);
@@ -548,7 +776,6 @@ pub const Renderer = struct {
                     bound_color = fg;
                 }
 
-                const x = left + @as(f32, @floatFromInt(col)) * cw;
                 self.queueGlyph(tex, &src, x, y);
 
                 if (cell.attrs.underline) {
@@ -559,6 +786,7 @@ pub const Renderer = struct {
                     self.fill(x, y + ch / 2, cw, self.hairline(), fg);
                     bound_tex = null;
                 }
+                col += 1;
             }
         }
 
@@ -587,9 +815,14 @@ pub const Renderer = struct {
         const ch: f32 = @floatFromInt(self.cellH());
         const x = left + @as(f32, @floatFromInt(t.cursor_col)) * cw;
         const y = top + @as(f32, @floatFromInt(t.cursor_row)) * ch;
-        self.fill(x, y, cw, ch, th.cursor);
-
         const cell = t.cellAt(t.cursor_row, t.cursor_col);
+        const span_w: f32 = if (cell.attrs.wide and t.cursor_col + 1 < t.cols) cw * 2 else cw;
+        self.fill(x, y, span_w, ch, th.cursor);
+
+        if (cell.ch == ' ' or cell.ch == 0) return;
+        if (cell.attrs.wide) {
+            if (self.drawDynamicGlyph(cell.ch, true, x, y, span_w, ch, th.cursor_text)) return;
+        }
         self.drawGlyph(cell.ch, x, y, th.cursor_text, cell.attrs.bold);
     }
 
@@ -676,29 +909,25 @@ pub const Renderer = struct {
         const bar = self.tabBar(tabs.count, width);
         const bar_h = bar.height();
         const tab_w = bar.tabWidth();
+        const hair = self.hairline();
         self.fill(0, top, width, bar_h, th.tab_bar_bg);
+        // Bottom divider drawn before the tabs so the active tab can paint over
+        // it and join the terminal ground seamlessly, as Tabby does.
+        self.fill(0, top + bar_h - hair, width, hair, th.tab_border);
 
         for (tabs.slice(), 0..) |*tab, i| {
             const x = bar.tabX(i);
             if (x >= width) break;
             const is_active = tabs.isActive(i);
             if (is_active) {
-                // The focused tab is washed with the accent at the top and
-                // settles into the terminal's own ground at the bottom, so it
-                // reads as the front-most tab without a hard outline.
-                self.fillVGradient(
-                    x,
-                    top,
-                    tab_w - 1,
-                    bar_h,
-                    theme.tabGradientTop(th),
-                    th.tab_active_bg,
-                );
-                self.fill(x, top, tab_w - 1, @max(2.0, self.hairline() * 2), th.ansi[4]);
+                // Flat active tab matching the terminal ground, with Tabby's
+                // clean 2px top indicator strip.
+                self.fill(x, top, tab_w - hair, bar_h, th.tab_active_bg);
+                self.fill(x, top, tab_w - hair, @max(2.0, hair * 2), theme.tabIndicator(th));
             } else {
-                self.fill(x, top, tab_w - 1, bar_h, th.tab_inactive_bg);
+                self.fill(x, top, tab_w - hair, bar_h - hair, th.tab_inactive_bg);
             }
-            self.fill(x + tab_w - 1, top, 1, bar_h, th.tab_border);
+            self.fill(x + tab_w - hair, top, hair, bar_h, th.tab_border);
 
             const fg = if (is_active) th.tab_active_fg else th.tab_inactive_fg;
 
@@ -710,7 +939,7 @@ pub const Renderer = struct {
                 top,
                 self.iconDrawSize(),
                 bar_h,
-                if (is_active) th.ansi[4] else th.tab_inactive_fg,
+                if (tab.kind == .ssh and is_active) th.ansi[4] else fg,
                 1.0,
             );
 
@@ -777,14 +1006,14 @@ pub const Renderer = struct {
         // "+" opens a shell tab; the caret beside it drops down the SSH host
         // list. Without them neither is discoverable without the shortcuts.
         const plus_x = bar.plusX();
-        self.fill(plus_x, top, bar.plusWidth(), bar_h, th.tab_bar_bg);
+        self.fill(plus_x, top, bar.plusWidth(), bar_h - hair, th.tab_bar_bg);
         self.drawIcon(.plus, plus_x, top, bar.plusWidth(), bar_h, th.tab_active_fg, 1.0);
 
         // The SSH button carries the connection icon at full size with a small
         // caret under it, so it reads as "open the list of connections".
         const ssh_x = bar.sshX();
         const ssh_w = bar.sshWidth();
-        self.fill(ssh_x, top, ssh_w, bar_h, th.tab_bar_bg);
+        self.fill(ssh_x, top, ssh_w, bar_h - hair, th.tab_bar_bg);
         self.drawIcon(.remote, ssh_x, top, ssh_w - cw * 0.8, bar_h, th.ansi[4], SSH_ICON_SCALE);
         self.drawIcon(
             .chevron_down,
@@ -795,8 +1024,6 @@ pub const Renderer = struct {
             th.tab_inactive_fg,
             0.6,
         );
-
-        self.fill(0, top + bar_h - 1, width, 1, th.tab_border);
     }
 
     /// The tab-bar geometry for the current cell size, shared by drawing and
@@ -960,7 +1187,8 @@ pub const Renderer = struct {
 
         const icon = self.iconDrawSize() * 0.8;
         var at = inset + cw / 2;
-        self.drawIcon(kind_icon, at, 0, icon, height, th.ansi[4], 0.8);
+        const icon_color = if (kind_icon == .remote) th.ansi[4] else th.tab_inactive_fg;
+        self.drawIcon(kind_icon, at, 0, icon, height, icon_color, 0.8);
         at += icon + cw / 3;
 
         const y = self.uiTextY(0, height);

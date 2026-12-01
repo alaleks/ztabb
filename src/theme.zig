@@ -43,43 +43,42 @@ pub const Theme = struct {
     hl_unknown: u32,
 };
 
-/// A soft, desaturated dark scheme in the spirit of JetBrains' Gerry Dark,
-/// lightened a step: the background is a blue-grey rather than near-black, so
-/// long sessions stay comfortable without the text losing contrast.
+/// Neutral dark charcoal matching Zed's current dark theme overrides and
+/// Tabby's Afterglow palette (#212121 ground, #181818 chrome, #D0D0D0 text).
 pub const dark = Theme{
     .kind = .dark,
-    .name = "gerry dark",
+    .name = "afterglow",
 
-    .bg = 0x242B38,
-    .fg = 0xCBD1DB,
-    .cursor = 0xD8DDE5,
-    .cursor_text = 0x242B38,
-    .selection = 0x425170,
+    .bg = 0x212121,
+    .fg = 0xD0D0D0,
+    .cursor = 0xD0D0D0,
+    .cursor_text = 0x212121,
+    .selection = 0x424242,
 
-    .tab_bar_bg = 0x1B222E,
-    .tab_active_bg = 0x2C3442,
-    .tab_inactive_bg = 0x202834,
-    .tab_active_fg = 0xE3E7ED,
-    .tab_inactive_fg = 0x8992A0,
-    .tab_border = 0x151C26,
+    .tab_bar_bg = 0x181818,
+    .tab_active_bg = 0x212121,
+    .tab_inactive_bg = 0x1D1D1D,
+    .tab_active_fg = 0xE6E9E6,
+    .tab_inactive_fg = 0x828282,
+    .tab_border = 0x151515,
 
     .ansi = .{
-        0x333740, 0xE06C77, 0x8FBF7F, 0xD9B072,
-        0x6FA8DC, 0xBE8FD4, 0x5FB3C0, 0xC6CCD6,
-        0x5A616E, 0xF08A96, 0xA6D493, 0xEEC888,
-        0x8CC0EC, 0xD3A7E4, 0x79CBD8, 0xEDF1F6,
+        0x151515, 0xCB5E5F, 0x7E8E50, 0xE5B567,
+        0x6C99BB, 0xB6659C, 0x7DD6CF, 0xD0D0D0,
+        0x505050, 0xDF7677, 0x99AC64, 0xF2C982,
+        0x89B4D4, 0xCD80B5, 0x9CE5DF, 0xF5F5F5,
     },
 
-    .hl_command = 0x6FC2B4,
-    .hl_builtin = 0x6FA8DC,
-    .hl_option = 0xD9B072,
-    .hl_string = 0xD9A07C,
-    .hl_number = 0xA6D493,
-    .hl_operator = 0xBE8FD4,
-    .hl_path = 0x9CC7EA,
-    .hl_variable = 0xD49BC4,
-    .hl_comment = 0x78838F,
-    .hl_unknown = 0xC6CCD6,
+    .hl_command = 0x829F5E,
+    .hl_builtin = 0x38BBD8,
+    .hl_option = 0xE5B567,
+    .hl_string = 0xCFA084,
+    .hl_number = 0x6F92E3,
+    .hl_operator = 0x60B492,
+    .hl_path = 0x93B7CE,
+    .hl_variable = 0xBA94CE,
+    .hl_comment = 0x828282,
+    .hl_unknown = 0xD0D0D0,
 };
 
 /// The light counterpart: a warm off-white ground rather than pure white, with
@@ -162,10 +161,11 @@ pub fn mix(a: u32, b: u32, t: f32) u32 {
         chan(a, b, t);
 }
 
-/// Top colour of the active tab's gradient: its own background lifted toward
-/// the accent, so the focused tab reads at a glance without a hard outline.
-pub fn tabGradientTop(t: *const Theme) u32 {
-    return mix(t.ansi[4], t.tab_active_bg, if (t.kind == .dark) 0.22 else 0.12);
+/// Top indicator bar colour for the active tab, matching Tabby's clean
+/// `current-tab-indicator` strip: a crisp neutral light rule on dark and a
+/// subtle accent on light.
+pub fn tabIndicator(t: *const Theme) u32 {
+    return if (t.kind == .dark) mix(t.fg, t.tab_active_bg, 0.72) else t.ansi[4];
 }
 
 pub fn byKind(kind: Kind) *const Theme {
@@ -226,7 +226,7 @@ test "byKind returns the matching theme" {
     try std.testing.expectEqual(Kind.dark, byKind(.dark).kind);
     try std.testing.expectEqual(Kind.light, byKind(.light).kind);
     try std.testing.expectEqualStrings("gerry light", byKind(.light).name);
-    try std.testing.expectEqualStrings("gerry dark", byKind(.dark).name);
+    try std.testing.expectEqualStrings("afterglow", byKind(.dark).name);
 }
 
 test "the dark ground sits above black but stays dark" {
@@ -242,14 +242,11 @@ test "mix interpolates between two colours" {
     try std.testing.expectEqual(@as(u32, 0x804121), mix(0xFF8040, 0x010101, 0.5));
 }
 
-test "the active tab gradient is visible but not garish" {
+test "the active tab indicator stands out cleanly from its tab" {
     for ([_]*const Theme{ &dark, &light }) |t| {
-        const top = tabGradientTop(t);
-        try std.testing.expect(top != t.tab_active_bg);
-        // Distinct from the inactive tabs beside it...
-        try std.testing.expect(contrastRatio(top, t.tab_inactive_bg) > 1.05);
-        // ...while the label stays readable across the whole sweep.
-        try std.testing.expect(contrastRatio(t.tab_active_fg, top) >= 4.0);
+        const ind = tabIndicator(t);
+        try std.testing.expect(ind != t.tab_active_bg);
+        try std.testing.expect(contrastRatio(ind, t.tab_active_bg) >= 3.0);
     }
 }
 

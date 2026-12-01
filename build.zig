@@ -22,9 +22,14 @@ pub fn build(b: *std.Build) void {
     const png_mod = mod(b, "src/png.zig", target, optimize);
     const panes_mod = mod(b, "src/panes.zig", target, optimize);
     const macos_mod = mod(b, "src/macos.zig", target, optimize);
-    // The Objective-C runtime, for the handful of window calls SDL does not
-    // wrap. Nothing else in the project touches it.
-    if (target.result.os.tag.isDarwin()) macos_mod.linkSystemLibrary("objc", .{});
+    // The Objective-C runtime and CoreText/CoreGraphics frameworks, for window
+    // integration and crisp native color emoji / wide-glyph rasterization.
+    if (target.result.os.tag.isDarwin()) {
+        macos_mod.linkSystemLibrary("objc", .{});
+        macos_mod.linkFramework("CoreFoundation", .{});
+        macos_mod.linkFramework("CoreGraphics", .{});
+        macos_mod.linkFramework("CoreText", .{});
+    }
     const pty_mod = mod(b, "src/pty.zig", target, optimize);
     // openpty and login_tty live in libutil on Linux and the BSDs; on macOS
     // they are part of libc, which is already linked.
@@ -96,6 +101,7 @@ pub fn build(b: *std.Build) void {
     render_mod.addImport("highlight", highlight_mod);
     render_mod.addImport("tabs", tabs_mod);
     render_mod.addImport("panes", panes_mod);
+    render_mod.addImport("macos", macos_mod);
 
     const app_mod = mod(b, "src/app.zig", target, optimize);
     app_mod.addImport("sdl", sdl_mod);

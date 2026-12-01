@@ -33,11 +33,18 @@ pub const Pane = struct {
 /// What it takes to run `ssh` for a host again.
 pub const Remote = struct {
     alias: [ssh.MAX_FIELD:0]u8 = @splat(0),
-    /// The user's config sets `ServerAliveInterval` for this host.
-    keepalive: bool,
+    /// Which connection options `~/.ssh/config` already defines for this host.
+    opts: ssh.HostOptions = .{},
 
     pub fn init(host: ssh.Host) error{NameTooLong}!Remote {
-        var r = Remote{ .keepalive = host.keepalive };
+        var r = Remote{
+            .opts = .{
+                .keepalive = host.keepalive,
+                .control_master = host.control_master,
+                .connect_timeout = host.connect_timeout,
+                .tcp_keepalive = host.tcp_keepalive,
+            },
+        };
         _ = try host.command(&r.alias);
         return r;
     }
@@ -48,20 +55,62 @@ pub const Remote = struct {
 const SSH_CONNECTION_LOST: u8 = 255;
 
 /// Without keepalives a dead network leaves ssh waiting on TCP for many
-/// minutes. OpenSSH's default count of three detects a failed connection in
-/// about 90 seconds; a count from the user's config still takes precedence.
-const KEEPALIVE_ARGS = [_][*:0]const u8{ "-o", "ServerAliveInterval=30" };
+/// minutes. 15s x 3 detects a dead link in ~45s and keeps NAT/VPN tunnels alive.
+const KEEPALIVE_ARGS = [_][*:0]const u8{
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+};
+const TCP_KEEPALIVE_ARGS = [_][*:0]const u8{ "-o", "TCPKeepAlive=yes" };
+const CONNECT_TIMEOUT_ARGS = [_][*:0]const u8{ "-o", "ConnectTimeout=10" };
+/// Multiplexing reuses an existing SSH transport for instant (~10-30ms) new
+/// tabs, splits and reconnects to the same host. POSIX only (Windows OpenSSH
+/// does not support Unix-socket ControlMaster).
+const CONTROL_MASTER_ARGS = [_][*:0]const u8{
+    "-o", "ControlMaster=auto",
+    "-o", "ControlPersist=10m",
+    "-o", "ControlPath=~/.ssh/.ztabb-%C",
+};
 
 const LOST_NOTICE = "\r\n\x1b[0;2m[connection lost \xe2\x80\x94 Enter: reconnect, Esc: close]\x1b[0m\r\n";
 
+fn sshDirExists() bool {
+    if (builtin.os.tag == .windows) return false;
+    const home = std.c.getenv("HOME") orelse return false;
+    var path_buf: [512]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buf, "{s}/.ssh", .{std.mem.span(home)}, 0) catch return false;
+    const access_fn = struct {
+        extern "c" fn access(p: [*:0]const u8, mode: c_int) c_int;
+    }.access;
+    return access_fn(path.ptr, 0) == 0;
+}
+
 fn spawnSsh(remote: *const Remote, cols: u16, rows: u16) pty.SpawnError!pty.Pty {
-    var argv: [2 + KEEPALIVE_ARGS.len][*:0]const u8 = undefined;
+    var argv: [2 + KEEPALIVE_ARGS.len + TCP_KEEPALIVE_ARGS.len + CONNECT_TIMEOUT_ARGS.len + CONTROL_MASTER_ARGS.len][*:0]const u8 = undefined;
     var n: usize = 0;
     argv[n] = "ssh";
     n += 1;
-    // The config wins when it has a say; ssh would let `-o` override it.
-    if (!remote.keepalive) {
+    // The user's ~/.ssh/config always wins when it sets an option; ssh lets
+    // command-line `-o` override config, so we only inject unset defaults.
+    if (!remote.opts.keepalive) {
         for (KEEPALIVE_ARGS) |arg| {
+            argv[n] = arg;
+            n += 1;
+        }
+    }
+    if (!remote.opts.tcp_keepalive) {
+        for (TCP_KEEPALIVE_ARGS) |arg| {
+            argv[n] = arg;
+            n += 1;
+        }
+    }
+    if (!remote.opts.connect_timeout) {
+        for (CONNECT_TIMEOUT_ARGS) |arg| {
+            argv[n] = arg;
+            n += 1;
+        }
+    }
+    if (builtin.os.tag != .windows and !remote.opts.control_master and sshDirExists()) {
+        for (CONTROL_MASTER_ARGS) |arg| {
             argv[n] = arg;
             n += 1;
         }
@@ -569,8 +618,9 @@ pub const Tabs = struct {
         if (slot_count == 0) return false;
 
         var buf: [64 * 1024]u8 = undefined;
+        var reply_buf: [64]u8 = undefined;
         var any = false;
-        const deadline = clock.ms() + PUMP_MS;
+        var deadline: ?i64 = null;
 
         var cursor = self.pump_cursor % slot_count;
         var quiet_slots: usize = 0;
@@ -588,15 +638,22 @@ pub const Tabs = struct {
                 if (n > 0) {
                     trace(buf[0..n]);
                     p.terminal.write(buf[0..n]);
+                    const reply = p.terminal.takeReply(&reply_buf);
+                    if (reply.len > 0) p.pty.write(reply) catch {};
                     t.connecting = false;
                     any = true;
                 }
             }
 
-            if (n == 0) quiet_slots += 1 else quiet_slots = 0;
-            // A full round can be expensive with many active panes, so stop
-            // after each read and resume at the next pane on the next call.
-            if (clock.ms() >= deadline) break;
+            if (n == 0) {
+                quiet_slots += 1;
+            } else {
+                quiet_slots = 0;
+                // Only pay for clock syscalls when data is actually flowing.
+                const now = clock.ms();
+                if (deadline == null) deadline = now + PUMP_MS;
+                if (now >= deadline.?) break;
+            }
         }
         self.pump_cursor = cursor;
         return any;
