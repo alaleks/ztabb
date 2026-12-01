@@ -96,6 +96,10 @@ pub const App = struct {
 
     running: bool = true,
     text_gate: TextGate = .{},
+    /// Physical key press waiting for its paired `TEXT_INPUT` event so Kitty
+    /// Keyboard Protocol flags 4 (alternate keys) and 16 (associated text)
+    /// carry both the base key and the OS-translated text.
+    pending_key: ?PendingKey = null,
     /// Something outside the terminal grid changed and the window must be
     /// redrawn even though no pty produced output.
     ui_dirty: bool = true,
@@ -569,6 +573,9 @@ pub const App = struct {
         const key = ev.key;
         // Only the press in flight may claim the text event that follows it.
         self.text_gate.keyPressed();
+        if (!isModifierKey(key)) {
+            self.pending_key = .{ .key = key, .mods = mods, .repeat = ev.repeat };
+        }
 
         if (self.menu != null) {
             // Any key dismisses it; Escape is just the obvious one.
@@ -650,7 +657,7 @@ pub const App = struct {
 
         var buf: [32]u8 = undefined;
         const kitty = tab.active().terminal.kittyFlags();
-        const bytes = encodeKeyKitty(key, mods, kitty, &buf) orelse return;
+        const bytes = encodeKeyKitty(key, mods, kitty, ev.repeat, &buf) orelse return;
         if (bytes.len == 0) return;
 
         // Only now is the press certainly the shell's, and only now do the
@@ -661,6 +668,7 @@ pub const App = struct {
         tab.active().terminal.scrollToBottom();
         self.clearSelection();
         // A key that produced its own bytes must not also arrive as text.
+        self.pending_key = null;
         self.text_gate.claim();
         tab.active().pty.write(bytes) catch {};
         self.pty_wrote = true;
@@ -733,14 +741,17 @@ pub const App = struct {
     }
 
     fn onTextInput(self: *App, ev: sdl.TextInputEvent) void {
+        const pending = self.pending_key;
+        self.pending_key = null;
         if (self.text_gate.consumeText()) return;
         const text = ev.text orelse return;
+        const raw = std.mem.span(text);
         if (self.picker != null) {
-            self.pickerText(std.mem.span(text));
+            self.pickerText(raw);
             return;
         }
         if (self.search != null) {
-            self.searchText(std.mem.span(text));
+            self.searchText(raw);
             return;
         }
         const tab = self.tabs.active() orelse return;
@@ -749,7 +760,14 @@ pub const App = struct {
         // is where typing invalidates what was highlighted.
         tab.active().terminal.scrollToBottom();
         self.clearSelection();
-        tab.active().pty.write(std.mem.span(text)) catch {};
+        const kitty = tab.active().terminal.kittyFlags();
+        if (kitty & 8 != 0) {
+            var buf: [128]u8 = undefined;
+            const encoded = encodeTextKitty(raw, pending, kitty, &buf);
+            tab.active().pty.write(encoded) catch {};
+        } else {
+            tab.active().pty.write(raw) catch {};
+        }
         self.pty_wrote = true;
     }
 
@@ -2318,26 +2336,54 @@ fn cursorFinal(key: u32) ?u8 {
     };
 }
 
+pub const PendingKey = struct {
+    key: u32,
+    mods: u16,
+    repeat: bool = false,
+};
+
+fn isModifierKey(key: u32) bool {
+    return switch (key) {
+        sdl.SDLK_LCTRL,
+        sdl.SDLK_LSHIFT,
+        sdl.SDLK_LALT,
+        sdl.SDLK_LGUI,
+        sdl.SDLK_RCTRL,
+        sdl.SDLK_RSHIFT,
+        sdl.SDLK_RALT,
+        sdl.SDLK_RGUI,
+        => true,
+        else => false,
+    };
+}
+
+fn kittyModBits(mods: u16) u8 {
+    return @as(u8, if (mods & sdl.KMOD_SHIFT != 0) 1 else 0) |
+        @as(u8, if (mods & sdl.KMOD_ALT != 0) 2 else 0) |
+        @as(u8, if (mods & sdl.KMOD_CTRL != 0) 4 else 0) |
+        @as(u8, if (mods & sdl.KMOD_GUI != 0) 8 else 0);
+}
+
 /// Encodes a key press honouring Kitty Keyboard Protocol `CSI u` flags when
 /// requested by the active program, falling back to legacy `encodeKey` when
-/// `flags == 0`. Uses only the caller's stack buffer (zero allocations).
-pub fn encodeKeyKitty(key: u32, mods: u16, flags: u8, buf: []u8) ?[]const u8 {
+/// `flags == 0`. Plain/Shift printable keys return `null` so `onTextInput`
+/// encodes them with their OS-translated UTF-8 text (shifted codepoints,
+/// non-Latin layouts and flag-16 associated text).
+pub fn encodeKeyKitty(key: u32, mods: u16, flags: u8, repeat: bool, buf: []u8) ?[]const u8 {
     if (flags == 0) return encodeKey(key, mods, buf);
 
-    const shift = mods & sdl.KMOD_SHIFT != 0;
     const alt = mods & sdl.KMOD_ALT != 0;
     const ctrl = mods & sdl.KMOD_CTRL != 0;
     const super = mods & sdl.KMOD_GUI != 0;
-    const mod_bits: u8 =
-        @as(u8, if (shift) 1 else 0) |
-        @as(u8, if (alt) 2 else 0) |
-        @as(u8, if (ctrl) 4 else 0) |
-        @as(u8, if (super) 8 else 0);
+    const mod_bits = kittyModBits(mods);
     const mod_param: u8 = 1 + mod_bits;
+    const report_events = (flags & 2) != 0;
     const report_all = (flags & 8) != 0;
+    const ev_repeat = report_events and repeat;
 
-    // Escape is always disambiguated as `CSI 27 u` once flag 1 is active.
+    // Escape is always disambiguated as `CSI 27 u` once flag 1 or 8 is active.
     if (key == sdl.SDLK_ESCAPE) {
+        if (ev_repeat) return std.mem.print(buf, "\x1b[27;{d}:2u", .{mod_param}) catch null;
         return if (mod_bits == 0)
             std.mem.print(buf, "\x1b[27u", .{}) catch null
         else
@@ -2353,8 +2399,11 @@ pub fn encodeKeyKitty(key: u32, mods: u16, flags: u8, buf: []u8) ?[]const u8 {
         else => null,
     };
     if (special_cp) |cp| {
-        if (mod_bits != 0) {
-            return std.mem.print(buf, "\x1b[{d};{d}u", .{ cp, mod_param }) catch null;
+        if (mod_bits != 0 or ev_repeat) {
+            return if (ev_repeat)
+                std.mem.print(buf, "\x1b[{d};{d}:2u", .{ cp, mod_param }) catch null
+            else
+                std.mem.print(buf, "\x1b[{d};{d}u", .{ cp, mod_param }) catch null;
         }
         if (report_all) {
             return std.mem.print(buf, "\x1b[{d}u", .{cp}) catch null;
@@ -2363,24 +2412,26 @@ pub fn encodeKeyKitty(key: u32, mods: u16, flags: u8, buf: []u8) ?[]const u8 {
     }
 
     // Disambiguate Ctrl/Alt/Super + ASCII printable (e.g. Ctrl+I -> CSI 105;5u,
-    // distinct from Tab; Ctrl+M -> CSI 109;5u, distinct from Enter).
+    // distinct from Tab; Ctrl+M -> CSI 109;5u, distinct from Enter). Plain and
+    // Shift-only printable keys stay `null` so `onTextInput` supplies the real
+    // shifted/localized character and flag-16 associated text.
     if (key >= 0x20 and key < 0x7f) {
         if (ctrl or alt or super) {
-            return std.mem.print(buf, "\x1b[{d};{d}u", .{ key, mod_param }) catch null;
-        }
-        if (report_all) {
-            return if (mod_bits == 0)
-                std.mem.print(buf, "\x1b[{d}u", .{key}) catch null
+            return if (ev_repeat)
+                std.mem.print(buf, "\x1b[{d};{d}:2u", .{ key, mod_param }) catch null
             else
                 std.mem.print(buf, "\x1b[{d};{d}u", .{ key, mod_param }) catch null;
         }
         return null;
     }
 
-    // Cursor / Home / End with any modifier carry the Kitty modifier parameter.
-    if (mod_bits != 0) {
+    // Cursor / Home / End with any modifier (or repeat) carry Kitty parameters.
+    if (mod_bits != 0 or ev_repeat) {
         if (cursorFinal(key)) |final| {
-            return std.mem.print(buf, "\x1b[1;{d}{c}", .{ mod_param, final }) catch null;
+            return if (ev_repeat)
+                std.mem.print(buf, "\x1b[1;{d}:2{c}", .{ mod_param, final }) catch null
+            else
+                std.mem.print(buf, "\x1b[1;{d}{c}", .{ mod_param, final }) catch null;
         }
         const tilde_num: ?u32 = switch (key) {
             sdl.SDLK_INSERT => 2,
@@ -2390,11 +2441,77 @@ pub fn encodeKeyKitty(key: u32, mods: u16, flags: u8, buf: []u8) ?[]const u8 {
             else => null,
         };
         if (tilde_num) |num| {
-            return std.mem.print(buf, "\x1b[{d};{d}~", .{ num, mod_param }) catch null;
+            return if (ev_repeat)
+                std.mem.print(buf, "\x1b[{d};{d}:2~", .{ num, mod_param }) catch null
+            else
+                std.mem.print(buf, "\x1b[{d};{d}~", .{ num, mod_param }) catch null;
         }
     }
 
     return encodeKey(key, mods, buf);
+}
+
+/// Encodes `TEXT_INPUT` UTF-8 text as a Kitty Keyboard Protocol `CSI u`
+/// sequence when flag 8 ("report all keys as escape codes") is enabled,
+/// attaching shifted alternate keys (flag 4), repeat state (flag 2), and
+/// associated text codepoints (flag 16). Zero heap allocations.
+pub fn encodeTextKitty(text: []const u8, pending: ?PendingKey, flags: u8, buf: []u8) []const u8 {
+    if (text.len == 0) return text;
+    var view = std.unicode.Utf8View.init(text) catch return text;
+    var it = view.iterator();
+    var cps: [16]u21 = undefined;
+    var cp_len: usize = 0;
+    while (it.nextCodepoint()) |cp| {
+        if (cp_len >= cps.len) break;
+        cps[cp_len] = cp;
+        cp_len += 1;
+    }
+    if (cp_len == 0) return text;
+
+    const mods: u16 = if (pending) |p| p.mods else 0;
+    const repeat = if (pending) |p| p.repeat else false;
+    const shift = mods & sdl.KMOD_SHIFT != 0;
+    const mod_bits = kittyModBits(mods);
+    const mod_param: u8 = 1 + mod_bits;
+    const report_events = (flags & 2) != 0;
+    const report_alt = (flags & 4) != 0;
+    const report_text = (flags & 16) != 0;
+    const ev_repeat = report_events and repeat;
+
+    var base_cp: u32 = cps[0];
+    var shifted_cp: ?u32 = null;
+    if (pending) |p| {
+        if (cp_len == 1 and p.key >= 0x20 and p.key < 0x110000 and shift and p.key != cps[0]) {
+            base_cp = p.key;
+            shifted_cp = cps[0];
+        }
+    }
+
+    var n: usize = 0;
+    n += (std.mem.print(buf[n..], "\x1b[{d}", .{base_cp}) catch return text).len;
+    if (report_alt) {
+        if (shifted_cp) |sc| {
+            n += (std.mem.print(buf[n..], ":{d}", .{sc}) catch return text).len;
+        }
+    }
+    const need_mod = mod_bits != 0 or ev_repeat or report_text;
+    if (need_mod) {
+        if (ev_repeat) {
+            n += (std.mem.print(buf[n..], ";{d}:2", .{mod_param}) catch return text).len;
+        } else {
+            n += (std.mem.print(buf[n..], ";{d}", .{mod_param}) catch return text).len;
+        }
+    }
+    if (report_text) {
+        for (cps[0..cp_len], 0..) |cp, i| {
+            const sep: u8 = if (i == 0) ';' else ':';
+            n += (std.mem.print(buf[n..], "{c}{d}", .{ sep, cp }) catch return text).len;
+        }
+    }
+    if (n >= buf.len) return text;
+    buf[n] = 'u';
+    n += 1;
+    return buf[0..n];
 }
 
 pub fn encodeKey(key: u32, mods: u16, buf: []u8) ?[]const u8 {
@@ -2900,18 +3017,53 @@ test "multiline paste guard triggers only outside bracketed paste mode" {
 test "encodeKeyKitty disambiguates Shift+Enter, Ctrl+I, Ctrl+M and Escape" {
     var buf: [32]u8 = undefined;
     // Flag 0 preserves legacy encoding.
-    try testing.expectEqualStrings("\r", encodeKeyKitty(sdl.SDLK_RETURN, sdl.KMOD_LSHIFT, 0, &buf).?);
-    try testing.expectEqualStrings("\x1b", encodeKeyKitty(sdl.SDLK_ESCAPE, 0, 0, &buf).?);
+    try testing.expectEqualStrings("\r", encodeKeyKitty(sdl.SDLK_RETURN, sdl.KMOD_LSHIFT, 0, false, &buf).?);
+    try testing.expectEqualStrings("\x1b", encodeKeyKitty(sdl.SDLK_ESCAPE, 0, 0, false, &buf).?);
 
     // Flag 1 disambiguates Escape, Shift+Enter, Ctrl+I (105) vs Tab (9), Ctrl+M (109).
-    try testing.expectEqualStrings("\x1b[27u", encodeKeyKitty(sdl.SDLK_ESCAPE, 0, 1, &buf).?);
-    try testing.expectEqualStrings("\x1b[13;2u", encodeKeyKitty(sdl.SDLK_RETURN, sdl.KMOD_LSHIFT, 1, &buf).?);
-    try testing.expectEqualStrings("\r", encodeKeyKitty(sdl.SDLK_RETURN, 0, 1, &buf).?);
-    try testing.expectEqualStrings("\x1b[105;5u", encodeKeyKitty(0x69, sdl.KMOD_LCTRL, 1, &buf).?); // Ctrl+I
-    try testing.expectEqualStrings("\x1b[109;5u", encodeKeyKitty(0x6d, sdl.KMOD_LCTRL, 1, &buf).?); // Ctrl+M
-    try testing.expectEqualStrings("\x1b[9;2u", encodeKeyKitty(sdl.SDLK_TAB, sdl.KMOD_LSHIFT, 1, &buf).?);
-    // Plain typing without modifiers still defers to TEXT_INPUT under flag 1.
-    try testing.expect(encodeKeyKitty(sdl.SDLK_A, 0, 1, &buf) == null);
+    try testing.expectEqualStrings("\x1b[27u", encodeKeyKitty(sdl.SDLK_ESCAPE, 0, 1, false, &buf).?);
+    try testing.expectEqualStrings("\x1b[13;2u", encodeKeyKitty(sdl.SDLK_RETURN, sdl.KMOD_LSHIFT, 1, false, &buf).?);
+    try testing.expectEqualStrings("\r", encodeKeyKitty(sdl.SDLK_RETURN, 0, 1, false, &buf).?);
+    try testing.expectEqualStrings("\x1b[105;5u", encodeKeyKitty(0x69, sdl.KMOD_LCTRL, 1, false, &buf).?); // Ctrl+I
+    try testing.expectEqualStrings("\x1b[109;5u", encodeKeyKitty(0x6d, sdl.KMOD_LCTRL, 1, false, &buf).?); // Ctrl+M
+    try testing.expectEqualStrings("\x1b[9;2u", encodeKeyKitty(sdl.SDLK_TAB, sdl.KMOD_LSHIFT, 1, false, &buf).?);
+    // Printable keys without Ctrl/Alt/Super defer to TEXT_INPUT even under flag 29
+    // so shifted punctuation (`:`) and associated text (flag 16) are preserved.
+    try testing.expect(encodeKeyKitty(sdl.SDLK_A, 0, 1, false, &buf) == null);
+    try testing.expect(encodeKeyKitty(sdl.SDLK_A, 0, 29, false, &buf) == null);
+    try testing.expect(encodeKeyKitty(';', sdl.KMOD_LSHIFT, 29, false, &buf) == null);
+    try testing.expectEqualStrings("\x1b[13u", encodeKeyKitty(sdl.SDLK_RETURN, 0, 29, false, &buf).?);
+}
+
+test "encodeTextKitty emits alternate keys and associated text for libvaxis/zpeek (flags 29)" {
+    var buf: [128]u8 = undefined;
+    const vaxis_flags: u8 = 1 | 4 | 8 | 16; // 29
+
+    // Plain ASCII 'a' includes associated text codepoint 97.
+    try testing.expectEqualStrings(
+        "\x1b[97;1;97u",
+        encodeTextKitty("a", .{ .key = 'a', .mods = 0 }, vaxis_flags, &buf),
+    );
+    // Shift+; produces ':' with shifted alternate key 58 and associated text 58.
+    try testing.expectEqualStrings(
+        "\x1b[59:58;2;58u",
+        encodeTextKitty(":", .{ .key = ';', .mods = sdl.KMOD_LSHIFT }, vaxis_flags, &buf),
+    );
+    // Shift+a produces 'A' with shifted alternate key 65 and associated text 65.
+    try testing.expectEqualStrings(
+        "\x1b[97:65;2;65u",
+        encodeTextKitty("A", .{ .key = 'a', .mods = sdl.KMOD_LSHIFT }, vaxis_flags, &buf),
+    );
+    // Non-Latin UTF-8 (Cyrillic 'ф' = U+0444 = 1092) carries its text codepoint.
+    try testing.expectEqualStrings(
+        "\x1b[1092;1;1092u",
+        encodeTextKitty("ф", .{ .key = 1092, .mods = 0 }, vaxis_flags, &buf),
+    );
+    // Repeat event with flag 2 set appends :2 to modifiers.
+    try testing.expectEqualStrings(
+        "\x1b[97;1:2;97u",
+        encodeTextKitty("a", .{ .key = 'a', .mods = 0, .repeat = true }, vaxis_flags | 2, &buf),
+    );
 }
 
 test "custom key bindings override defaults and free previous keys" {
