@@ -61,13 +61,37 @@ pub const CursorStyle = enum(u8) {
     bar,
 };
 
+pub const UnderlineStyle = enum(u3) {
+    none = 0,
+    single = 1,
+    double = 2,
+    curly = 3,
+    dotted = 4,
+    dashed = 5,
+};
+
+/// Packs styled underline metadata into the free byte alongside `Attrs`,
+/// keeping `Cell` at 16 bytes with zero heap allocations.
+pub const ExtraAttrs = packed struct(u8) {
+    underline_style: UnderlineStyle = .none,
+    /// 0 means inherit foreground colour; 1..31 indexes `Terminal.ul_colors`.
+    underline_color: u5 = 0,
+};
+
 pub const Cell = struct {
     ch: u21 = ' ',
     fg: Color = .default,
     bg: Color = .default,
     attrs: Attrs = .{},
+    extra: ExtraAttrs = .{},
+    /// 0 means no hyperlink; non-zero indexes `Terminal`'s OSC 8 link pool.
+    link_id: u16 = 0,
 
     pub const blank = Cell{};
+
+    comptime {
+        if (@sizeOf(Cell) != 16) @compileError("Cell must stay 16 bytes");
+    }
 };
 
 /// Cursor position plus the attributes saved by DECSC / restored by DECRC.
@@ -77,6 +101,7 @@ const SavedCursor = struct {
     fg: Color = .default,
     bg: Color = .default,
     attrs: Attrs = .{},
+    extra: ExtraAttrs = .{},
     auto_wrap: bool = true,
 };
 
@@ -130,6 +155,11 @@ pub const Terminal = struct {
     fg: Color = .default,
     bg: Color = .default,
     attrs: Attrs = .{},
+    extra: ExtraAttrs = .{},
+    /// Small fixed palette for SGR 58 underline colours (1-indexed via `extra.underline_color`).
+    ul_colors: [31]Color = @splat(.default),
+    ul_color_len: u8 = 0,
+    ul_color_next: u8 = 0,
 
     /// Inclusive scrolling region (DECSTBM).
     scroll_top: u32 = 0,
@@ -891,12 +921,14 @@ pub const Terminal = struct {
                 .fg = self.fg,
                 .bg = self.bg,
                 .attrs = attrs,
+                .extra = self.extra,
             };
             self.cells[self.idx(self.cursor_row, self.cursor_col + 1)] = .{
                 .ch = 0,
                 .fg = self.fg,
                 .bg = self.bg,
                 .attrs = .{},
+                .extra = self.extra,
             };
             if (self.cursor_col + 2 >= self.cols) {
                 self.cursor_col = self.cols - 1;
@@ -916,6 +948,7 @@ pub const Terminal = struct {
             .fg = self.fg,
             .bg = self.bg,
             .attrs = attrs,
+            .extra = self.extra,
         };
         if (self.cursor_col + 1 >= self.cols) {
             if (self.auto_wrap) self.wrap_pending = true;
@@ -953,12 +986,16 @@ pub const Terminal = struct {
                 .fg = prev.fg,
                 .bg = prev.bg,
                 .attrs = attrs,
+                .extra = prev.extra,
+                .link_id = prev.link_id,
             };
             self.cells[self.idx(self.cursor_row, 1)] = .{
                 .ch = 0,
                 .fg = prev.fg,
                 .bg = prev.bg,
                 .attrs = .{},
+                .extra = prev.extra,
+                .link_id = prev.link_id,
             };
             if (self.cols == 2) {
                 self.cursor_col = 1;
@@ -1295,6 +1332,7 @@ pub const Terminal = struct {
         self.fg = .default;
         self.bg = .default;
         self.attrs = .{};
+        self.extra = .{};
     }
 
     pub fn reset(self: *Terminal) void {
@@ -1529,6 +1567,7 @@ pub const Terminal = struct {
                     .fg = self.fg,
                     .bg = self.bg,
                     .attrs = attrs,
+                    .extra = self.extra,
                 };
             }
 
@@ -1885,6 +1924,7 @@ pub const Terminal = struct {
             .fg = self.fg,
             .bg = self.bg,
             .attrs = self.attrs,
+            .extra = self.extra,
             .auto_wrap = self.auto_wrap,
         };
     }
@@ -1895,8 +1935,33 @@ pub const Terminal = struct {
         self.fg = self.saved.fg;
         self.bg = self.saved.bg;
         self.attrs = self.saved.attrs;
+        self.extra = self.saved.extra;
         self.auto_wrap = self.saved.auto_wrap;
         self.wrap_pending = false;
+    }
+
+    fn internUnderlineColor(self: *Terminal, color: Color) u5 {
+        if (color == .default) return 0;
+        for (self.ul_colors[0..self.ul_color_len], 0..) |existing, slot_i| {
+            if (existing.eql(color)) return @intCast(slot_i + 1);
+        }
+        if (self.ul_color_len < self.ul_colors.len) {
+            const slot_i = self.ul_color_len;
+            self.ul_colors[slot_i] = color;
+            self.ul_color_len += 1;
+            return @intCast(slot_i + 1);
+        }
+        const slot_i = self.ul_color_next;
+        self.ul_colors[slot_i] = color;
+        self.ul_color_next = @intCast((@as(usize, slot_i) + 1) % self.ul_colors.len);
+        return @intCast(slot_i + 1);
+    }
+
+    /// Resolves a cell's underline colour (SGR 58) or falls back to `fg`.
+    pub fn resolveUnderlineColor(self: *const Terminal, cell: Cell, th: *const theme.Theme, fallback_fg: u32) u32 {
+        const slot = cell.extra.underline_color;
+        if (slot == 0 or slot > self.ul_color_len) return fallback_fg;
+        return resolveColor(self.ul_colors[slot - 1], th, fallback_fg);
     }
 
     fn skipSubparams(self: *const Terminal, i: *usize) void {
@@ -1918,11 +1983,22 @@ pub const Terminal = struct {
                 2 => self.attrs.dim = true,
                 3 => self.attrs.italic = true,
                 4 => {
-                    // `4` or `4:1..5` enables underline; `4:0` disables it.
+                    // `4` or `4:1..5` selects underline style; `4:0` turns it off.
                     if (i + 1 < self.param_count and self.param_sep[i + 1] == ':') {
-                        self.attrs.underline = self.params[i + 1] != 0;
+                        const style: UnderlineStyle = switch (self.params[i + 1]) {
+                            0 => .none,
+                            1 => .single,
+                            2 => .double,
+                            3 => .curly,
+                            4 => .dotted,
+                            5 => .dashed,
+                            else => .single,
+                        };
+                        self.extra.underline_style = style;
+                        self.attrs.underline = style != .none;
                         self.skipSubparams(&i);
                     } else {
+                        self.extra.underline_style = .single;
                         self.attrs.underline = true;
                     }
                 },
@@ -1934,7 +2010,10 @@ pub const Terminal = struct {
                     self.attrs.dim = false;
                 },
                 23 => self.attrs.italic = false,
-                24 => self.attrs.underline = false,
+                24 => {
+                    self.attrs.underline = false;
+                    self.extra.underline_style = .none;
+                },
                 27 => self.attrs.inverse = false,
                 28 => self.attrs.hidden = false,
                 29 => self.attrs.strike = false,
@@ -1944,7 +2023,12 @@ pub const Terminal = struct {
                 40...47 => self.bg = .{ .indexed = @intCast(self.params[i] - 40) },
                 48 => self.bg = self.extendedColor(&i) orelse self.bg,
                 49 => self.bg = .default,
-                58 => _ = self.extendedColor(&i), // underline colour: consume cleanly
+                58 => {
+                    if (self.extendedColor(&i)) |c| {
+                        self.extra.underline_color = self.internUnderlineColor(c);
+                    }
+                },
+                59 => self.extra.underline_color = 0,
                 90...97 => self.fg = .{ .indexed = @intCast(self.params[i] - 90 + 8) },
                 100...107 => self.bg = .{ .indexed = @intCast(self.params[i] - 100 + 8) },
                 else => self.skipSubparams(&i),
@@ -4167,4 +4251,25 @@ test "DECSCUSR sets cursor shape and blink state" {
     t.reset();
     try testing.expectEqual(CursorStyle.block, t.cursor_style);
     try testing.expect(!t.cursor_blink);
+}
+
+test "SGR 4:x underline styles and SGR 58/59 underline colour keep Cell at 16 bytes" {
+    try testing.expectEqual(@as(usize, 16), @sizeOf(Cell));
+    var t = try testTerm(12, 2);
+    defer t.deinit();
+
+    t.write("\x1b[4:3;58:2::255:85:85mE\x1b[59;4:2mD\x1b[24mN");
+    const c0 = t.cellAt(0, 0);
+    try testing.expect(c0.attrs.underline);
+    try testing.expectEqual(UnderlineStyle.curly, c0.extra.underline_style);
+    try testing.expectEqual(@as(u32, 0xFF5555), t.resolveUnderlineColor(c0, &theme.dark, 0x112233));
+
+    const c1 = t.cellAt(0, 1);
+    try testing.expect(c1.attrs.underline);
+    try testing.expectEqual(UnderlineStyle.double, c1.extra.underline_style);
+    try testing.expectEqual(@as(u32, 0x112233), t.resolveUnderlineColor(c1, &theme.dark, 0x112233));
+
+    const c2 = t.cellAt(0, 2);
+    try testing.expect(!c2.attrs.underline);
+    try testing.expectEqual(UnderlineStyle.none, c2.extra.underline_style);
 }

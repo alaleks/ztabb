@@ -395,6 +395,7 @@ pub const App = struct {
             }
             const had_output = self.tabs.pumpAll();
             if (had_output) self.takeClipboards();
+            if (self.tabs.takeBadgeDirty()) self.ui_dirty = true;
             const scrolled = self.autoScroll();
             // Animated labels need regular frames while they are moving.
             const connecting = self.tabs.anyConnecting() or self.marqueeRunning();

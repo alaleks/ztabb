@@ -759,8 +759,10 @@ pub const Renderer = struct {
             var col: u32 = 0;
             while (col < t.cols) {
                 const cell = cells[col];
-                if (cell.attrs.underline or cell.attrs.strike) has_decorations = true;
-                if (cell.ch == ' ' or cell.ch == 0) {
+                if (cell.attrs.underline or cell.attrs.strike or isProceduralGlyph(cell.ch)) {
+                    has_decorations = true;
+                }
+                if (cell.ch == ' ' or cell.ch == 0 or isProceduralGlyph(cell.ch)) {
                     col += 1;
                     continue;
                 }
@@ -861,19 +863,276 @@ pub const Renderer = struct {
         // Pass 3: underline and strikethrough decorations, merged horizontally
         // into contiguous colour runs so they neither flush glyph batches nor
         // leave hair-line seams between cells.
+        // Pass 3: procedural box/block glyphs plus underline and strikethrough
+        // decorations, drawn with untextured fills so glyph batches stay intact.
         if (has_decorations) {
             const hl_h = self.hairline();
             for (0..t.rows) |ri| {
                 const row: u32 = @intCast(ri);
                 const cells = t.viewRow(row);
                 const y = origin + @as(f32, @floatFromInt(row)) * ch;
-                self.drawDecorationRuns(cells, row, left, y + ch - hl_h, cw, hl_h, th, hl, view.focused, .underline);
+                for (cells, 0..) |cell, ci| {
+                    if (!isProceduralGlyph(cell.ch)) continue;
+                    const col: u32 = @intCast(ci);
+                    const fg = paneFg(resolveCellFg(cell, col, row, th, hl), th, view.focused);
+                    self.drawProceduralGlyph(cell.ch, left + @as(f32, @floatFromInt(col)) * cw, y, cw, ch, fg);
+                }
+                self.drawUnderlineRuns(t, cells, row, left, y, cw, ch, hl_h, th, hl, view.focused);
                 self.drawDecorationRuns(cells, row, left, y + ch / 2, cw, hl_h, th, hl, view.focused, .strike);
             }
         }
 
         self.drawCursor(t, th, origin, left, view);
         self.drawScrollIndicator(t, th, origin, left);
+    }
+
+    const Arm = enum(u2) { none, light, heavy, double };
+    const BoxArms = struct { up: Arm = .none, right: Arm = .none, down: Arm = .none, left: Arm = .none };
+
+    /// Box-drawing lines and crisp block elements drawn geometrically rather
+    /// than sampled from a font bitmap, so TUI frames join without gaps.
+    pub fn isProceduralGlyph(cp: u21) bool {
+        return switch (cp) {
+            0x2580...0x2590, 0x2594...0x259F => true,
+            else => boxArms(cp) != null,
+        };
+    }
+
+    fn boxArms(cp: u21) ?BoxArms {
+        return switch (cp) {
+            0x2500 => .{ .left = .light, .right = .light }, // ─
+            0x2501 => .{ .left = .heavy, .right = .heavy }, // ━
+            0x2502 => .{ .up = .light, .down = .light }, // │
+            0x2503 => .{ .up = .heavy, .down = .heavy }, // ┃
+            0x250C, 0x256D => .{ .right = .light, .down = .light }, // ┌ ╭
+            0x250F => .{ .right = .heavy, .down = .heavy }, // ┏
+            0x2510, 0x256E => .{ .left = .light, .down = .light }, // ┐ ╮
+            0x2513 => .{ .left = .heavy, .down = .heavy }, // ┓
+            0x2514, 0x2570 => .{ .up = .light, .right = .light }, // └ ╰
+            0x2517 => .{ .up = .heavy, .right = .heavy }, // ┗
+            0x2518, 0x256F => .{ .up = .light, .left = .light }, // ┘ ╯
+            0x251B => .{ .up = .heavy, .left = .heavy }, // ┛
+            0x251C => .{ .up = .light, .down = .light, .right = .light }, // ├
+            0x2523 => .{ .up = .heavy, .down = .heavy, .right = .heavy }, // ┣
+            0x2524 => .{ .up = .light, .down = .light, .left = .light }, // ┤
+            0x252B => .{ .up = .heavy, .down = .heavy, .left = .heavy }, // ┫
+            0x252C => .{ .left = .light, .right = .light, .down = .light }, // ┬
+            0x2533 => .{ .left = .heavy, .right = .heavy, .down = .heavy }, // ┳
+            0x2534 => .{ .left = .light, .right = .light, .up = .light }, // ┴
+            0x253B => .{ .left = .heavy, .right = .heavy, .up = .heavy }, // ┻
+            0x253C => .{ .up = .light, .down = .light, .left = .light, .right = .light }, // ┼
+            0x254B => .{ .up = .heavy, .down = .heavy, .left = .heavy, .right = .heavy }, // ╋
+            0x2550 => .{ .left = .double, .right = .double }, // ═
+            0x2551 => .{ .up = .double, .down = .double }, // ║
+            0x2554 => .{ .right = .double, .down = .double }, // ╔
+            0x2557 => .{ .left = .double, .down = .double }, // ╗
+            0x255A => .{ .up = .double, .right = .double }, // ╚
+            0x255D => .{ .up = .double, .left = .double }, // ╝
+            0x2560 => .{ .up = .double, .down = .double, .right = .double }, // ╠
+            0x2563 => .{ .up = .double, .down = .double, .left = .double }, // ╣
+            0x2566 => .{ .left = .double, .right = .double, .down = .double }, // ╦
+            0x2569 => .{ .left = .double, .right = .double, .up = .double }, // ╩
+            0x256C => .{ .up = .double, .down = .double, .left = .double, .right = .double }, // ╬
+            0x2574 => .{ .left = .light }, // ╴
+            0x2575 => .{ .up = .light }, // ╵
+            0x2576 => .{ .right = .light }, // ╶
+            0x2577 => .{ .down = .light }, // ╷
+            0x2578 => .{ .left = .heavy }, // ╸
+            0x2579 => .{ .up = .heavy }, // ╹
+            0x257A => .{ .right = .heavy }, // ╺
+            0x257B => .{ .down = .heavy }, // ╻
+            else => null,
+        };
+    }
+
+    fn drawProceduralGlyph(self: *Renderer, cp: u21, x: f32, y: f32, cw: f32, ch: f32, color: u32) void {
+        if (cp >= 0x2580 and cp <= 0x259F) {
+            self.drawBlockGlyph(cp, x, y, cw, ch, color);
+            return;
+        }
+        const arms = boxArms(cp) orelse return;
+        const lw = self.hairline();
+        const hw = @max(lw * 2, @round(cw * 0.22));
+        const cx = x + @floor((cw - lw) / 2);
+        const cy = y + @floor((ch - lw) / 2);
+        const hcx = x + @floor((cw - hw) / 2);
+        const hcy = y + @floor((ch - hw) / 2);
+        const d_off = @max(lw, @round(lw * 1.4));
+
+        // Vertical arms
+        switch (arms.up) {
+            .none => {},
+            .light => self.fill(cx, y, lw, (cy - y) + lw, color),
+            .heavy => self.fill(hcx, y, hw, (hcy - y) + hw, color),
+            .double => {
+                const top_end = if (arms.down == .double) ch else (cy - y) + d_off + lw;
+                self.fill(cx - d_off, y, lw, top_end, color);
+                self.fill(cx + d_off, y, lw, top_end, color);
+            },
+        }
+        switch (arms.down) {
+            .none => {},
+            .light => self.fill(cx, cy, lw, (y + ch) - cy, color),
+            .heavy => self.fill(hcx, hcy, hw, (y + ch) - hcy, color),
+            .double => {
+                if (arms.up != .double) {
+                    const start_y = cy - d_off;
+                    self.fill(cx - d_off, start_y, lw, (y + ch) - start_y, color);
+                    self.fill(cx + d_off, start_y, lw, (y + ch) - start_y, color);
+                }
+            },
+        }
+        // Horizontal arms
+        switch (arms.left) {
+            .none => {},
+            .light => self.fill(x, cy, (cx - x) + lw, lw, color),
+            .heavy => self.fill(x, hcy, (hcx - x) + hw, hw, color),
+            .double => {
+                const left_w = if (arms.right == .double) cw else (cx - x) + d_off + lw;
+                self.fill(x, cy - d_off, left_w, lw, color);
+                self.fill(x, cy + d_off, left_w, lw, color);
+            },
+        }
+        switch (arms.right) {
+            .none => {},
+            .light => self.fill(cx, cy, (x + cw) - cx, lw, color),
+            .heavy => self.fill(hcx, hcy, (x + cw) - hcx, hw, color),
+            .double => {
+                if (arms.left != .double) {
+                    const start_x = cx - d_off;
+                    self.fill(start_x, cy - d_off, (x + cw) - start_x, lw, color);
+                    self.fill(start_x, cy + d_off, (x + cw) - start_x, lw, color);
+                }
+            },
+        }
+    }
+
+    fn drawBlockGlyph(self: *Renderer, cp: u21, x: f32, y: f32, cw: f32, ch: f32, color: u32) void {
+        const half_w = @floor(cw / 2);
+        const half_h = @floor(ch / 2);
+        switch (cp) {
+            0x2580 => self.fill(x, y, cw, half_h, color), // ▀
+            0x2581...0x2588 => { // ▁..█ lower n/8
+                const n: f32 = @floatFromInt(cp - 0x2580);
+                const h = @round(ch * n / 8.0);
+                self.fill(x, y + ch - h, cw, h, color);
+            },
+            0x2589...0x258F => { // ▉..▏ left (8-k)/8
+                const n: f32 = @floatFromInt(0x2590 - cp);
+                const w = @round(cw * n / 8.0);
+                self.fill(x, y, w, ch, color);
+            },
+            0x2590 => self.fill(x + half_w, y, cw - half_w, ch, color), // ▐
+            0x2594 => self.fill(x, y, cw, @max(1.0, @round(ch / 8.0)), color), // ▔
+            0x2595 => { // ▕
+                const w = @max(1.0, @round(cw / 8.0));
+                self.fill(x + cw - w, y, w, ch, color);
+            },
+            0x2596...0x259F => {
+                // Quadrant bitmasks: bit0=UL, bit1=UR, bit2=LL, bit3=LR
+                const masks = [_]u4{
+                    0b0100, // ▖ LL
+                    0b1000, // ▗ LR
+                    0b0001, // ▘ UL
+                    0b1101, // ▙ UL+LL+LR
+                    0b1001, // ▚ UL+LR
+                    0b0111, // ▛ UL+UR+LL
+                    0b1011, // ▜ UL+UR+LR
+                    0b0010, // ▝ UR
+                    0b0110, // ▞ UR+LL
+                    0b1110, // ▟ UR+LL+LR
+                };
+                const m = masks[cp - 0x2596];
+                if (m & 0b0001 != 0) self.fill(x, y, half_w, half_h, color);
+                if (m & 0b0010 != 0) self.fill(x + half_w, y, cw - half_w, half_h, color);
+                if (m & 0b0100 != 0) self.fill(x, y + half_h, half_w, ch - half_h, color);
+                if (m & 0b1000 != 0) self.fill(x + half_w, y + half_h, cw - half_w, ch - half_h, color);
+            },
+            else => {},
+        }
+    }
+
+    fn drawUnderlineRuns(
+        self: *Renderer,
+        t: *const term.Terminal,
+        cells: []const term.Cell,
+        row: u32,
+        left: f32,
+        row_y: f32,
+        cw: f32,
+        ch: f32,
+        h: f32,
+        th: *const theme.Theme,
+        hl: ?HighlightOverlay,
+        focused: bool,
+    ) void {
+        var col: u32 = 0;
+        while (col < cells.len) {
+            const cell = cells[col];
+            if (!cell.attrs.underline) {
+                col += 1;
+                continue;
+            }
+            const style: term.UnderlineStyle = if (cell.extra.underline_style == .none) .single else cell.extra.underline_style;
+            const fg = resolveCellFg(cell, col, row, th, hl);
+            const color = paneFg(t.resolveUnderlineColor(cell, th, fg), th, focused);
+            const start = col;
+            var span: u32 = if (cell.attrs.wide and col + 1 < cells.len) 2 else 1;
+            col += span;
+            while (col < cells.len) {
+                const next = cells[col];
+                if (!next.attrs.underline) break;
+                const next_style: term.UnderlineStyle = if (next.extra.underline_style == .none) .single else next.extra.underline_style;
+                if (next_style != style) break;
+                const next_fg = resolveCellFg(next, col, row, th, hl);
+                if (paneFg(t.resolveUnderlineColor(next, th, next_fg), th, focused) != color) break;
+                const step: u32 = if (next.attrs.wide and col + 1 < cells.len) 2 else 1;
+                span += step;
+                col += step;
+            }
+            const x = left + @as(f32, @floatFromInt(start)) * cw;
+            const w = @as(f32, @floatFromInt(span)) * cw;
+            const base_y = row_y + ch - h;
+            switch (style) {
+                .none, .single => self.fill(x, base_y, w, h, color),
+                .double => {
+                    self.fill(x, base_y, w, h, color);
+                    self.fill(x, base_y - h * 2, w, h, color);
+                },
+                .curly => {
+                    const step = @max(h * 1.5, 2.0);
+                    var cx = x;
+                    var phase: u32 = 0;
+                    while (cx < x + w) : ({
+                        cx += step;
+                        phase +%= 1;
+                    }) {
+                        const seg_w = @min(step, x + w - cx);
+                        const dy: f32 = switch (phase & 3) {
+                            0 => 0,
+                            1, 3 => h,
+                            else => h * 2,
+                        };
+                        self.fill(cx, base_y - dy, seg_w, h, color);
+                    }
+                },
+                .dotted => {
+                    const step = @max(h * 2, 2.0);
+                    var cx = x;
+                    while (cx < x + w) : (cx += step) {
+                        self.fill(cx, base_y, @min(h, x + w - cx), h, color);
+                    }
+                },
+                .dashed => {
+                    const dash = @max(cw * 0.55, h * 3);
+                    const step = @max(cw, dash + h * 2);
+                    var cx = x;
+                    while (cx < x + w) : (cx += step) {
+                        self.fill(cx, base_y, @min(dash, x + w - cx), h, color);
+                    }
+                },
+            }
+        }
     }
 
     const DecorationKind = enum { underline, strike };
@@ -1099,15 +1358,30 @@ pub const Renderer = struct {
 
             // A globe or prompt icon marks what kind of tab this is, set in
             // from the edge and given room before the label starts.
+            const icon_x = x + TAB_PAD_CELLS * cw;
+            const icon_w = self.iconDrawSize();
             self.drawIcon(
                 if (tab.kind == .ssh) .remote else .terminal,
-                x + TAB_PAD_CELLS * cw,
+                icon_x,
                 top,
-                self.iconDrawSize(),
+                icon_w,
                 bar_h,
                 if (tab.kind == .ssh and is_active) th.ansi[4] else fg,
                 1.0,
             );
+            // Activity / BEL dot on background tabs so finished builds or
+            // alerts are visible without stealing focus.
+            if (!is_active and !tab.connecting and (tab.bell or tab.activity)) {
+                const dot = @max(4.0, hair * 3);
+                const dot_color = if (tab.bell) th.ansi[3] else th.ansi[4];
+                self.fill(
+                    @round(icon_x + icon_w - dot * 0.6),
+                    @round(top + (bar_h - icon_w) / 2),
+                    dot,
+                    dot,
+                    dot_color,
+                );
+            }
 
             // The label is set in the smaller interface face, so its budget is
             // counted in that cell rather than the terminal's.
@@ -2952,4 +3226,14 @@ test "DynamicCache clock eviction keeps hot glyphs without full wipes" {
     const still_hot = cache.lookup(hot_cp, true);
     try testing.expect(!still_hot.fresh);
     try testing.expectEqual(hot_hit.slot, still_hot.slot);
+}
+
+test "procedural glyphs cover box-drawing corners, doubles and block elements" {
+    try testing.expect(Renderer.isProceduralGlyph(0x2500)); // ─
+    try testing.expect(Renderer.isProceduralGlyph(0x256D)); // ╭
+    try testing.expect(Renderer.isProceduralGlyph(0x2554)); // ╔
+    try testing.expect(Renderer.isProceduralGlyph(0x2588)); // █
+    try testing.expect(Renderer.isProceduralGlyph(0x259B)); // ▛
+    try testing.expect(!Renderer.isProceduralGlyph('A'));
+    try testing.expect(!Renderer.isProceduralGlyph(0x2591)); // ░ stays textured
 }

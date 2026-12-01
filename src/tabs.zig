@@ -135,6 +135,10 @@ pub const Tab = struct {
     /// prompt or a banner, which is also the moment the user has something to
     /// look at.
     connecting: bool = false,
+    /// Background tab produced output while unfocused; cleared when selected.
+    activity: bool = false,
+    /// Background tab rang BEL (or completed a command) while unfocused.
+    bell: bool = false,
     /// Name set when the tab was opened; the OSC title overrides it for
     /// display when the program sets one.
     label: [MAX_LABEL]u8,
@@ -304,6 +308,8 @@ pub const Tabs = struct {
     items: [MAX_TABS]Tab = undefined,
     count: usize = 0,
     active_idx: usize = 0,
+    /// True when a background tab changed its activity/bell badge since last render.
+    badge_dirty: bool = false,
     /// Next pane to poll, so a busy early pane cannot starve later ones.
     pump_cursor: usize = 0,
     scrollback_rows: u32 = term.Terminal.DEFAULT_SCROLLBACK,
@@ -400,7 +406,20 @@ pub const Tabs = struct {
         } else if (self.active_idx == idx) {
             // Focus the tab that slid into this slot, or the new last tab.
             self.active_idx = @min(idx, self.count - 1);
+            self.clearBadges(self.active_idx);
         }
+    }
+
+    fn clearBadges(self: *Tabs, idx: usize) void {
+        if (idx >= self.count) return;
+        self.items[idx].activity = false;
+        self.items[idx].bell = false;
+    }
+
+    pub fn takeBadgeDirty(self: *Tabs) bool {
+        const was = self.badge_dirty;
+        self.badge_dirty = false;
+        return was;
     }
 
     /// Closes a half-open range, from the end so indices stay valid.
@@ -416,6 +435,7 @@ pub const Tabs = struct {
     pub fn switchTo(self: *Tabs, idx: usize) Error!void {
         if (idx >= self.count) return error.InvalidIndex;
         self.active_idx = idx;
+        self.clearBadges(idx);
     }
 
     pub fn moveTab(self: *Tabs, from: usize, to: usize) Error!void {
@@ -439,11 +459,13 @@ pub const Tabs = struct {
     pub fn next(self: *Tabs) void {
         if (self.count == 0) return;
         self.active_idx = (self.active_idx + 1) % self.count;
+        self.clearBadges(self.active_idx);
     }
 
     pub fn prev(self: *Tabs) void {
         if (self.count == 0) return;
         self.active_idx = (self.active_idx + self.count - 1) % self.count;
+        self.clearBadges(self.active_idx);
     }
 
     /// Whether any tab is still waiting on a connection, which is what keeps
@@ -625,7 +647,8 @@ pub const Tabs = struct {
         var cursor = self.pump_cursor % slot_count;
         var quiet_slots: usize = 0;
         while (quiet_slots < slot_count) {
-            const t = &self.items[cursor / panes.MAX_PANES];
+            const tab_idx = cursor / panes.MAX_PANES;
+            const t = &self.items[tab_idx];
             const slot = &t.slots[cursor % panes.MAX_PANES];
             cursor = (cursor + 1) % slot_count;
 
@@ -641,6 +664,19 @@ pub const Tabs = struct {
                     const reply = p.terminal.takeReply(&reply_buf);
                     if (reply.len > 0) p.pty.write(reply) catch {};
                     t.connecting = false;
+                    if (tab_idx != self.active_idx) {
+                        if (!t.activity) {
+                            t.activity = true;
+                            self.badge_dirty = true;
+                        }
+                        if (p.terminal.bell) {
+                            p.terminal.bell = false;
+                            if (!t.bell) {
+                                t.bell = true;
+                                self.badge_dirty = true;
+                            }
+                        }
+                    }
                     any = true;
                 }
             }
