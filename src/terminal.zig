@@ -261,6 +261,11 @@ pub const Terminal = struct {
     active_link: u16 = 0,
     /// Lazily allocated OSC 8 URL ring buffer.
     links: ?*LinkPool = null,
+    /// Kitty Keyboard Protocol progressive-enhancement flag stacks (primary + alt).
+    kitty_stack: [8]u8 = @splat(0),
+    kitty_len: u8 = 0,
+    alt_kitty_stack: [8]u8 = @splat(0),
+    alt_kitty_len: u8 = 0,
 
     /// True whenever the screen changed since the renderer last cleared it.
     dirty: bool = true,
@@ -1445,6 +1450,8 @@ pub const Terminal = struct {
         self.prompt_len = 0;
         self.command_done = false;
         self.active_link = 0;
+        self.kitty_len = 0;
+        self.alt_kitty_len = 0;
         self.dirty = true;
     }
 
@@ -1478,11 +1485,13 @@ pub const Terminal = struct {
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.view_offset = 0;
+        self.alt_kitty_len = 0;
         self.dirty = true;
     }
 
     fn leaveAltScreen(self: *Terminal) void {
         const alt = self.alt orelse return;
+        self.alt_kitty_len = 0;
         @memcpy(self.cells, alt);
         self.row_base = self.alt_base;
         @memcpy(self.wrapped, self.alt_wrapped[0..@min(self.alt_wrapped.len, self.wrapped.len)]);
@@ -1520,6 +1529,57 @@ pub const Terminal = struct {
     pub fn linkUrl(self: *const Terminal, id: u16) ?[]const u8 {
         const lp = self.links orelse return null;
         return lp.get(id);
+    }
+
+    /// Active Kitty Keyboard Protocol progressive-enhancement flags (0 = legacy).
+    pub fn kittyFlags(self: *const Terminal) u8 {
+        if (self.alt != null) {
+            return if (self.alt_kitty_len > 0) self.alt_kitty_stack[self.alt_kitty_len - 1] else 0;
+        }
+        return if (self.kitty_len > 0) self.kitty_stack[self.kitty_len - 1] else 0;
+    }
+
+    fn handleKittyKeyboard(self: *Terminal, private: u8) void {
+        const stack = if (self.alt != null) &self.alt_kitty_stack else &self.kitty_stack;
+        const len = if (self.alt != null) &self.alt_kitty_len else &self.kitty_len;
+        switch (private) {
+            '?' => {
+                var tmp: [16]u8 = undefined;
+                const flags = if (len.* > 0) stack[len.* - 1] else 0;
+                const reply = std.mem.print(&tmp, "\x1b[?{d}u", .{flags}) catch return;
+                self.queueReply(reply);
+            },
+            '>' => {
+                const flags: u8 = @intCast(self.paramRaw(0, 0) & 0x1F);
+                if (len.* == stack.len) {
+                    std.mem.copyForwards(u8, stack[0 .. stack.len - 1], stack[1..]);
+                    stack[stack.len - 1] = flags;
+                } else {
+                    stack[len.*] = flags;
+                    len.* += 1;
+                }
+            },
+            '<' => {
+                const count: u8 = @intCast(@min(self.param(0, 1), stack.len));
+                len.* -|= count;
+            },
+            '=' => {
+                const flags: u8 = @intCast(self.paramRaw(0, 0) & 0x1F);
+                const mode = self.param(1, 1);
+                if (len.* == 0) {
+                    stack[0] = 0;
+                    len.* = 1;
+                }
+                const top = &stack[len.* - 1];
+                switch (mode) {
+                    1 => top.* = flags,
+                    2 => top.* |= flags,
+                    3 => top.* &= ~flags,
+                    else => {},
+                }
+            },
+            else => {},
+        }
     }
 
     fn recordPrompt(self: *Terminal) void {
@@ -2069,8 +2129,13 @@ pub const Terminal = struct {
             switch (final) {
                 'h' => self.setPrivateMode(true),
                 'l' => self.setPrivateMode(false),
+                'u' => self.handleKittyKeyboard('?'),
                 else => {},
             }
+            return;
+        }
+        if (self.csi_private == '>' or self.csi_private == '<' or self.csi_private == '=') {
+            if (final == 'u') self.handleKittyKeyboard(self.csi_private);
             return;
         }
         if (self.csi_private != 0) return;
@@ -4858,4 +4923,63 @@ test "OSC 8 hyperlinks attach URLs without growing Cell and resolve via urlAt" {
     // Unsafe schemes are rejected.
     t.write("\r\n\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07");
     try testing.expectEqual(@as(u16, 0), t.cellAt(1, 0).link_id);
+}
+
+test "Kitty keyboard protocol pushes, queries, modifies and pops flags per screen" {
+    var t = try testTerm(16, 3);
+    defer t.deinit();
+    var reply: [64]u8 = undefined;
+
+    try testing.expectEqual(@as(u8, 0), t.kittyFlags());
+    t.write("\x1b[>1u\x1b[?u");
+    try testing.expectEqual(@as(u8, 1), t.kittyFlags());
+    try testing.expectEqualStrings("\x1b[?1u", t.takeReply(&reply));
+
+    t.write("\x1b[=4;2u"); // bitwise OR -> 5
+    try testing.expectEqual(@as(u8, 5), t.kittyFlags());
+
+    // Alternate screen gets its own independent stack.
+    t.write("\x1b[?1049h");
+    try testing.expectEqual(@as(u8, 0), t.kittyFlags());
+    t.write("\x1b[>3u");
+    try testing.expectEqual(@as(u8, 3), t.kittyFlags());
+
+    t.write("\x1b[?1049l");
+    try testing.expectEqual(@as(u8, 5), t.kittyFlags());
+
+    t.write("\x1b[<1u");
+    try testing.expectEqual(@as(u8, 0), t.kittyFlags());
+}
+
+test "hot path write, search and selection perform zero heap allocations" {
+    var t = try Terminal.init(testing.allocator, 80, 24, 64);
+    defer {
+        t.gpa = testing.allocator;
+        t.deinit();
+    }
+    // Pre-warm scrollback so ring growth is already settled.
+    for (0..70) |_| t.write("warmup line\r\n");
+
+    // Swap in a FailingAllocator with fail_index = 0: any heap allocation
+    // anywhere in parsing, OSC 7/133, SGR, search or selection will count > 0.
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    t.gpa = fail.allocator();
+
+    const payload =
+        "\x1b]0;ztabb\x07" ++
+        "\x1b]7;file://host/Users/dev/project\x07" ++
+        "\x1b]133;A\x07" ++
+        "\x1b[4:3;58:2::255:80:80m$ cargo test --release\x1b[0m\r\n" ++
+        "running 128 tests ... ok. 128 passed; 0 failed; finished in 0.04s\r\n" ++
+        "\x1b[6 q\x1b[>1u\x1b[?u\x1b[<1u\x1b]133;D;0\x07";
+    for (0..32) |_| t.write(payload);
+
+    const summary = t.searchQuery("passed", null);
+    try testing.expect(summary.total > 0);
+    var out: [256]u8 = undefined;
+    const sel = wordSelection(&t, t.absRow(0), 2);
+    _ = selectedText(&t, sel, &out);
+
+    try testing.expectEqual(@as(usize, 0), fail.allocated_bytes);
+    try testing.expectEqual(@as(usize, 0), fail.allocations);
 }
