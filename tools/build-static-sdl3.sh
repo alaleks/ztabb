@@ -21,7 +21,8 @@ sdl_src=
 attempt=1
 while [ "$attempt" -le 3 ]; do
     sdl_src="$tmp/SDL-$attempt"
-    if git -c http.version=HTTP/1.1 clone --quiet --depth 1 --branch "$SDL_TAG" \
+    if git -c http.version=HTTP/1.1 -c advice.detachedHead=false \
+        clone --quiet --depth 1 --branch "$SDL_TAG" \
         https://github.com/libsdl-org/SDL.git "$sdl_src"; then
         break
     fi

@@ -27,7 +27,7 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 tmp=$(mktemp -d)
-git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git "$tmp/SDL"
+git -c advice.detachedHead=false clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git "$tmp/SDL"
 cmake -S "$tmp/SDL" -B "$tmp/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF
 cmake --build "$tmp/build" --parallel
