@@ -55,18 +55,29 @@ Grab a file from the [latest release](https://github.com/alaleks/ztabb/releases/
 
 ## Features
 
-- **Tabs and panes** — split in any direction, move focus with arrows.
+- **Tabs and panes** — split in any direction, move focus with arrows, dim
+  unfocused splits with a hollow cursor, and spot background tab activity or
+  finished commands via subtle badges.
 - **Full VT/xterm emulation** — alternate screen, scroll regions, 256 colours
-  and truecolor, bracketed paste, mouse reporting.
+  and truecolor, `DECSCUSR` cursor shapes, styled underlines (`SGR 4:x`,
+  `SGR 58`), synchronized output (`?2026`), bracketed paste with multiline
+  guard, mouse reporting, `OSC 52` copy, `OSC 8` hyperlinks, and Kitty
+  Keyboard Protocol (`CSI u`).
+- **Shell integration (`OSC 7` / `OSC 133`)** — new tabs and splits inherit
+  the current directory; jump straight between prompts.
+- **Scrollback search & Command Palette** — incremental `Cmd+F` search across
+  history and `Cmd+P` command palette with zero allocations.
 - **Re-wraps on resize** — history included.
-- **SSH in one keystroke** — hosts come from `~/.ssh/config`. A dropped
-  connection keeps its tab and history; Enter reconnects.
+- **SSH in one keystroke** — hosts come from `~/.ssh/config` with `ControlMaster`
+  multiplexing. A dropped connection keeps its tab and history; Enter reconnects.
 - **Command colouring** — the line you are typing is syntax-highlighted.
 - **Light and dark themes** — switch live; text already on screen recolours.
   Every colour pair is WCAG-checked.
-- **JetBrains Mono built in** — with Powerline glyphs, so `agnoster` and
-  `powerlevel10k` work without a Nerd Font, plus emoji and common symbols
-  (shown in one monochrome cell).
+- **JetBrains Mono built in** — with ligatures, pixel-snapped procedural
+  box-drawing and block glyphs, Powerline glyphs, and native CoreText color
+  emoji / CJK fallback on macOS.
+- **Live-reloaded config** — optional `~/.config/ztabb/config` updates theme,
+  font size, cursor style, highlighting and paste guard without restarting.
 
 ## Why it is light
 
@@ -83,32 +94,54 @@ Metal renderer themselves (88 MB empty); ztabb's own share is about 23 MB.
 
 - Redraws only when something changes — no 60 fps of a motionless prompt.
 - 16 bytes per cell, 63 KB for a new tab, a 4 MB cap on each tab's history.
-- Zero allocations in the render loop.
+- Zero allocations in the render loop, parser hot path (SIMD ASCII fast path),
+  and scrollback search; 3-pass GPU batching with O(1) clock/LRU dynamic glyph
+  caching.
 
 ## Keys
 
 The modifier is **Cmd** or **Ctrl+Shift** — both work everywhere. Plain Ctrl
 stays with the shell.
 
-| Key                         | Action                         |
-| --------------------------- | ------------------------------ |
-| `Cmd+T` / `Cmd+N`           | New tab                        |
-| `Cmd+D` / `Cmd+E`           | Split right / down             |
-| `Cmd+←→↑↓`                  | Move between panes             |
-| `Cmd+W`                     | Close pane                     |
-| `Cmd+1…9`, `Cmd+[` `]`      | Switch tab                     |
-| `Cmd+S`                     | SSH hosts                      |
-| `Cmd+Y`                     | Light / dark                   |
-| `Cmd+L`                     | Command colouring on / off     |
-| `Cmd+=` `-` `0`             | Font size up / down / reset    |
-| `Cmd+C` / `Cmd+V`           | Copy / paste                   |
-| `Shift+PageUp` / `PageDown` | Scroll history                 |
+| Key                         | Action                                  |
+| --------------------------- | --------------------------------------- |
+| `Cmd+P`                     | Command palette                         |
+| `Cmd+F`                     | Find in scrollback (`Enter`/`Shift+Enter`) |
+| `Cmd+T` / `Cmd+N`           | New tab (inherits current directory)    |
+| `Cmd+D` / `Cmd+E`           | Split right / down (inherits directory) |
+| `Cmd+←→↑↓`                  | Move between panes (or prompts if 1 pane) |
+| `Cmd+PageUp` / `PageDown`   | Jump to previous / next prompt (`OSC 133`) |
+| `Cmd+W`                     | Close pane                              |
+| `Cmd+1…9`, `Cmd+[` `]`      | Switch tab                              |
+| `Cmd+S`                     | SSH hosts                               |
+| `Cmd+Y`                     | Light / dark                            |
+| `Cmd+L`                     | Command colouring on / off              |
+| `Cmd+=` `-` `0`             | Font size up / down / reset             |
+| `Cmd+C` / `Cmd+V`           | Copy / paste                            |
+| `Shift+PageUp` / `PageDown` | Scroll history                          |
 
 - **Ctrl+C** copies when there is a selection, interrupts otherwise.
-- **Shift+drag** selects text while a program (vim, an agent) owns the mouse.
+- **Double-click** selects a word, **triple-click** selects the whole wrapped
+  line, and **Alt+drag** draws a rectangular block selection.
+- **Shift+drag** selects text while a program (vim, an agent) owns the mouse;
+  **Shift+click** opens `OSC 8` hyperlinks and plain URLs.
 - **Right-click** opens a menu: copy, paste, split, close.
 - **Right-click a tab** to close it, all tabs, or tabs to its left or right. Closing all tabs exits the window.
 - `ZTABB_THEME=light ztabb` starts in the light theme.
+
+## Configuration
+
+Optional `~/.config/ztabb/config` (or `$XDG_CONFIG_HOME/ztabb/config`),
+reloaded automatically while running:
+
+```ini
+theme = dark          # dark | light
+font_size = 14        # snapped to the nearest baked point size
+highlight = true      # command-line syntax highlighting
+cursor = block        # block | underline | bar
+cursor_blink = false  # true | false
+paste_guard = true    # confirm multiline paste outside bracketed paste
+```
 
 ## Build from source
 
