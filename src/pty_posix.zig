@@ -43,6 +43,7 @@ const libc = struct {
     extern "c" fn waitpid(pid: posix.pid_t, status: ?*c_int, options: c_int) posix.pid_t;
     extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
     extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+    extern "c" fn chdir(path: [*:0]const u8) c_int;
     extern "c" fn setsid() posix.pid_t;
     extern "c" fn dup2(old: c_int, new: c_int) c_int;
     extern "c" fn kill(pid: posix.pid_t, sig: c_int) c_int;
@@ -108,6 +109,16 @@ pub const Pty = struct {
         cols: u16,
         rows: u16,
     ) SpawnError!Pty {
+        return spawnInDir(argv, extra_env, cols, rows, null);
+    }
+
+    pub fn spawnInDir(
+        argv: []const [*:0]const u8,
+        extra_env: []const [*:0]const u8,
+        cols: u16,
+        rows: u16,
+        cwd: ?[]const u8,
+    ) SpawnError!Pty {
         std.debug.assert(argv.len > 0);
 
         var master: c_int = -1;
@@ -131,6 +142,15 @@ pub const Pty = struct {
         if (sfd >= 0) _ = libc.fcntl(slave, F_SETFD, sfd | FD_CLOEXEC);
 
         var env = buildEnv(extra_env);
+        var cwd_buf: [512:0]u8 = @splat(0);
+        var cwd_ptr: ?[*:0]const u8 = null;
+        if (cwd) |dir| {
+            if (dir.len > 0 and dir.len < cwd_buf.len) {
+                @memcpy(cwd_buf[0..dir.len], dir);
+                cwd_buf[dir.len] = 0;
+                cwd_ptr = &cwd_buf;
+            }
+        }
 
         const pid = std.c.fork();
         if (pid < 0) return error.ForkFailed;
@@ -139,6 +159,7 @@ pub const Pty = struct {
             // Child: become a session leader owning the slave as its controlling
             // terminal, then hand the fds over as stdin/stdout/stderr.
             _ = libc.close(master);
+            if (cwd_ptr) |dir_z| _ = libc.chdir(dir_z);
             childExec(slave, argv, &env);
             // childExec only returns when exec fails; the parent sees the pty
             // close, which it reports as the tab's process exiting.
@@ -156,11 +177,16 @@ pub const Pty = struct {
 
     /// Convenience wrapper: runs the user's login shell.
     pub fn spawnShell(cols: u16, rows: u16) SpawnError!Pty {
+        return spawnShellInDir(cols, rows, null);
+    }
+
+    /// Runs the user's login shell, starting inside `cwd` when supplied.
+    pub fn spawnShellInDir(cols: u16, rows: u16, cwd: ?[]const u8) SpawnError!Pty {
         const shell = defaultShell();
         // `-l` so the shell sources the user's profile and zsh startup files.
         const argv = [_][*:0]const u8{ shell, "-l" };
         const env = [_][*:0]const u8{ "TERM=xterm-256color", "COLORTERM=truecolor" };
-        return spawn(&argv, &env, cols, rows);
+        return spawnInDir(&argv, &env, cols, rows, cwd);
     }
 
     /// Reads whatever the child has produced. Returns 0 when nothing is ready.

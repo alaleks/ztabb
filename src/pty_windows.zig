@@ -273,6 +273,16 @@ pub const Pty = struct {
         cols: u16,
         rows: u16,
     ) SpawnError!Pty {
+        return spawnInDir(argv, extra_env, cols, rows, null);
+    }
+
+    pub fn spawnInDir(
+        argv: []const [*:0]const u8,
+        extra_env: []const [*:0]const u8,
+        cols: u16,
+        rows: u16,
+        cwd: ?[]const u8,
+    ) SpawnError!Pty {
         _ = extra_env;
         std.debug.assert(argv.len > 0);
         const gpa = std.heap.page_allocator;
@@ -409,6 +419,17 @@ pub const Pty = struct {
             return error.ForkFailed;
         cmdline[n] = 0;
 
+        var cwd_w: [512]u16 = undefined;
+        var cwd_ptr: ?[*:0]const u16 = null;
+        if (cwd) |dir| {
+            if (dir.len > 0) {
+                if (std.unicode.utf8ToUtf16Le(cwd_w[0 .. cwd_w.len - 1], dir)) |wn| {
+                    cwd_w[wn] = 0;
+                    cwd_ptr = @ptrCast(&cwd_w);
+                } else |_| {}
+            }
+        }
+
         var pi = std.mem.zeroes(PROCESS_INFORMATION);
         if (!CreateProcessW(
             null,
@@ -423,7 +444,7 @@ pub const Pty = struct {
             // was the last place this call differed from it.
             EXTENDED_STARTUPINFO_PRESENT,
             null,
-            null,
+            cwd_ptr,
             &si,
             &pi,
         ).toBool()) return error.ForkFailed;
@@ -444,8 +465,12 @@ pub const Pty = struct {
     }
 
     pub fn spawnShell(cols: u16, rows: u16) SpawnError!Pty {
+        return spawnShellInDir(cols, rows, null);
+    }
+
+    pub fn spawnShellInDir(cols: u16, rows: u16, cwd: ?[]const u8) SpawnError!Pty {
         const argv = [_][*:0]const u8{defaultShell()};
-        return spawn(&argv, &.{}, cols, rows);
+        return spawnInDir(&argv, &.{}, cols, rows, cwd);
     }
 
     /// Reads whatever the child has produced, returning 0 when nothing is

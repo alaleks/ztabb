@@ -334,14 +334,19 @@ pub const Tabs = struct {
 
     /// Opens a tab running the user's login shell.
     pub fn addShell(self: *Tabs, cols: u32, rows: u32) Error!usize {
+        return self.addShellInDir(cols, rows, null);
+    }
+
+    /// Opens a tab running the user's login shell inside `cwd` (when non-empty).
+    pub fn addShellInDir(self: *Tabs, cols: u32, rows: u32, cwd: ?[]const u8) Error!usize {
         const shell = pty.defaultShell();
         const name = std.fs.path.basename(std.mem.span(shell));
-        return self.add(.shell, name, cols, rows, null);
+        return self.add(.shell, name, cols, rows, null, cwd);
     }
 
     /// Opens a tab running `ssh <alias>`, labelled with the host alias.
     pub fn addSsh(self: *Tabs, host: ssh.Host, cols: u32, rows: u32) Error!usize {
-        return self.add(.ssh, host.alias, cols, rows, host);
+        return self.add(.ssh, host.alias, cols, rows, host, null);
     }
 
     fn add(
@@ -351,6 +356,7 @@ pub const Tabs = struct {
         cols: u32,
         rows: u32,
         host: ?ssh.Host,
+        cwd: ?[]const u8,
     ) Error!usize {
         if (self.count >= MAX_TABS) return error.TooManyTabs;
 
@@ -361,7 +367,10 @@ pub const Tabs = struct {
             Remote.init(h) catch return error.InvalidIndex
         else
             null;
-        var p = if (remote) |*rm| try spawnSsh(rm, c, r) else try pty.Pty.spawnShell(c, r);
+        var p = if (remote) |*rm|
+            try spawnSsh(rm, c, r)
+        else
+            try pty.Pty.spawnShellInDir(c, r, cwd);
         // The pty owns a live child process; if the screen fails to allocate it
         // must be torn down rather than left running headless.
         errdefer p.close();
@@ -669,13 +678,16 @@ pub const Tabs = struct {
                             t.activity = true;
                             self.badge_dirty = true;
                         }
-                        if (p.terminal.bell) {
+                        if (p.terminal.bell or p.terminal.command_done) {
                             p.terminal.bell = false;
+                            p.terminal.command_done = false;
                             if (!t.bell) {
                                 t.bell = true;
                                 self.badge_dirty = true;
                             }
                         }
+                    } else {
+                        p.terminal.command_done = false;
                     }
                     any = true;
                 }
@@ -749,9 +761,15 @@ pub const Tabs = struct {
         tab.tree.layout(self.area, &rects);
         const r = rects[id];
 
-        var p = try pty.Pty.spawnShell(
+        const active_pane = tab.active();
+        const cwd: ?[]const u8 = if (active_pane.remote == null and active_pane.terminal.cwd_len > 0)
+            active_pane.terminal.cwdSlice()
+        else
+            null;
+        var p = try pty.Pty.spawnShellInDir(
             @intCast(@min(r.w, std.math.maxInt(u16))),
             @intCast(@min(r.h, std.math.maxInt(u16))),
+            cwd,
         );
         errdefer p.close();
         const t = try term.Terminal.init(self.gpa, r.w, r.h, self.scrollback_rows);

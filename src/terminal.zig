@@ -118,6 +118,9 @@ const ParseState = enum {
 
 pub const MAX_PARAMS = 32;
 pub const MAX_TITLE = 128;
+pub const MAX_OSC = 512;
+pub const MAX_CWD = 512;
+pub const MAX_PROMPTS = 256;
 /// Largest OSC 52 payload accepted, in base64 bytes: a few megabytes of text.
 pub const MAX_CLIPBOARD = 8 << 20;
 
@@ -192,6 +195,17 @@ pub const Terminal = struct {
     /// Window title from OSC 0/1/2, used as the tab label.
     title: [MAX_TITLE]u8 = @splat(0),
     title_len: usize = 0,
+    /// Current working directory reported by the shell via OSC 7.
+    cwd: [MAX_CWD]u8 = @splat(0),
+    cwd_len: usize = 0,
+    /// Total rows pushed to scrollback; gives every prompt a stable line id.
+    total_scrolled: u64 = 0,
+    /// Ring of monotonic line numbers marked by OSC 133;A (prompt start).
+    prompt_rows: [MAX_PROMPTS]u64 = @splat(0),
+    prompt_head: usize = 0,
+    prompt_len: usize = 0,
+    /// Set by OSC 133;D (command finished); cleared by the tab manager.
+    command_done: bool = false,
 
     /// True whenever the screen changed since the renderer last cleared it.
     dirty: bool = true,
@@ -216,7 +230,7 @@ pub const Terminal = struct {
     /// Pending terminal-to-host response bytes (e.g. CPR `\x1b[row;colR`).
     reply_buf: [64]u8 = @splat(0),
     reply_len: usize = 0,
-    osc_buf: [MAX_TITLE]u8 = @splat(0),
+    osc_buf: [MAX_OSC]u8 = @splat(0),
     osc_len: usize = 0,
     /// OSC 52 is the one string too long for `osc_buf`, so it grows here.
     osc52: bool = false,
@@ -733,6 +747,7 @@ pub const Terminal = struct {
         self.sb_wrapped[self.sb_head] = self.wrapAt(row).*;
         self.sb_head = (self.sb_head + 1) % self.sb_rows;
         if (self.sb_len < self.sb_rows) self.sb_len += 1;
+        self.total_scrolled += 1;
         // Keep the viewport anchored to the same text while it is scrolled back.
         if (self.view_offset > 0 and self.view_offset < self.sb_len) self.view_offset += 1;
     }
@@ -1357,6 +1372,9 @@ pub const Terminal = struct {
         self.saved = .{};
         self.eraseRange(0, self.cells.len);
         @memset(self.wrapped, false);
+        self.prompt_head = 0;
+        self.prompt_len = 0;
+        self.command_done = false;
         self.dirty = true;
     }
 
@@ -1423,6 +1441,71 @@ pub const Terminal = struct {
 
     pub fn titleSlice(self: *const Terminal) []const u8 {
         return self.title[0..self.title_len];
+    }
+
+    pub fn cwdSlice(self: *const Terminal) []const u8 {
+        return self.cwd[0..self.cwd_len];
+    }
+
+    fn recordPrompt(self: *Terminal) void {
+        const line_id = self.total_scrolled + self.cursor_row;
+        // Avoid duplicate entries when a shell repaints the same prompt line.
+        if (self.prompt_len > 0) {
+            const last = (self.prompt_head + MAX_PROMPTS - 1) % MAX_PROMPTS;
+            if (self.prompt_rows[last] == line_id) return;
+        }
+        self.prompt_rows[self.prompt_head] = line_id;
+        self.prompt_head = (self.prompt_head + 1) % MAX_PROMPTS;
+        if (self.prompt_len < MAX_PROMPTS) self.prompt_len += 1;
+    }
+
+    /// Scrolls the viewport up to the nearest earlier OSC 133;A prompt mark.
+    /// Returns true if the viewport moved.
+    pub fn jumpPrevPrompt(self: *Terminal) bool {
+        if (self.prompt_len == 0 or self.alt != null) return false;
+        const oldest = self.total_scrolled -| self.sb_len;
+        const cur_top = self.total_scrolled -| self.view_offset;
+        var best: ?u64 = null;
+        for (0..self.prompt_len) |k| {
+            const pos = (self.prompt_head + MAX_PROMPTS - 1 - k) % MAX_PROMPTS;
+            const row_id = self.prompt_rows[pos];
+            if (row_id < oldest) continue;
+            if (row_id < cur_top) {
+                best = row_id;
+                break;
+            }
+        }
+        const target = best orelse return false;
+        const new_off: u32 = @intCast(@min(self.total_scrolled -| target, self.sb_len));
+        if (new_off == self.view_offset) return false;
+        self.view_offset = new_off;
+        self.dirty = true;
+        return true;
+    }
+
+    /// Scrolls the viewport down to the nearest later OSC 133;A prompt mark,
+    /// or back to the live screen when already at or past the newest prompt.
+    pub fn jumpNextPrompt(self: *Terminal) bool {
+        if (self.view_offset == 0 or self.alt != null) return false;
+        const cur_top = self.total_scrolled -| self.view_offset;
+        var best: ?u64 = null;
+        const start = (self.prompt_head + MAX_PROMPTS - self.prompt_len) % MAX_PROMPTS;
+        for (0..self.prompt_len) |k| {
+            const pos = (start + k) % MAX_PROMPTS;
+            const row_id = self.prompt_rows[pos];
+            if (row_id > cur_top and row_id <= self.total_scrolled) {
+                best = row_id;
+                break;
+            }
+        }
+        const new_off: u32 = if (best) |target|
+            @intCast(@min(self.total_scrolled -| target, self.sb_len))
+        else
+            0;
+        if (new_off == self.view_offset) return false;
+        self.view_offset = new_off;
+        self.dirty = true;
+        return true;
     }
 
     // -- colour resolution -------------------------------------------------
@@ -2128,8 +2211,8 @@ pub const Terminal = struct {
         if (self.osc_len == 3 and std.mem.eql(u8, self.osc_buf[0..3], "52;")) self.osc52 = true;
     }
 
-    /// OSC 0, 1 and 2 all carry a window/icon title; 52 copies to the
-    /// clipboard; anything else is ignored.
+    /// Handles OSC 0/1/2 (window title), 7 (working directory), 52 (clipboard)
+    /// and 133 (FinalTerm / shell integration prompt marks).
     fn finishOsc(self: *Terminal) void {
         if (self.osc52) {
             self.osc52 = false;
@@ -2142,15 +2225,70 @@ pub const Terminal = struct {
         self.osc_len = 0;
         const sep = std.mem.indexOfScalar(u8, s, ';') orelse return;
         const code = s[0..sep];
-        if (!(std.mem.eql(u8, code, "0") or
-            std.mem.eql(u8, code, "1") or
-            std.mem.eql(u8, code, "2"))) return;
+        const payload = s[sep + 1 ..];
 
-        const text = s[sep + 1 ..];
-        const n = @min(text.len, MAX_TITLE);
-        @memcpy(self.title[0..n], text[0..n]);
-        self.title_len = n;
-        self.dirty = true;
+        if (std.mem.eql(u8, code, "0") or
+            std.mem.eql(u8, code, "1") or
+            std.mem.eql(u8, code, "2"))
+        {
+            const n = @min(payload.len, MAX_TITLE);
+            @memcpy(self.title[0..n], payload[0..n]);
+            self.title_len = n;
+            self.dirty = true;
+            return;
+        }
+        if (std.mem.eql(u8, code, "7")) {
+            self.parseOsc7(payload);
+            return;
+        }
+        if (std.mem.eql(u8, code, "133")) {
+            if (payload.len == 0) return;
+            switch (payload[0]) {
+                'A' => self.recordPrompt(),
+                'D' => self.command_done = true,
+                else => {},
+            }
+            return;
+        }
+    }
+
+    /// Parses an `OSC 7` working directory URL (`file://host/path`) into `cwd`
+    /// with percent-decoding and zero heap allocations.
+    fn parseOsc7(self: *Terminal, url: []const u8) void {
+        const prefix = "file://";
+        if (!std.mem.startsWith(u8, url, prefix)) return;
+        const rest = url[prefix.len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return;
+        const encoded = rest[slash..];
+        if (encoded.len == 0) return;
+
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < encoded.len and out_len < MAX_CWD) {
+            if (encoded[i] == '%' and i + 2 < encoded.len) {
+                if (hexVal(encoded[i + 1])) |hi| {
+                    if (hexVal(encoded[i + 2])) |lo| {
+                        self.cwd[out_len] = (hi << 4) | lo;
+                        out_len += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            self.cwd[out_len] = encoded[i];
+            out_len += 1;
+            i += 1;
+        }
+        self.cwd_len = out_len;
+    }
+
+    fn hexVal(ch: u8) ?u8 {
+        return switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'f' => ch - 'a' + 10,
+            'A'...'F' => ch - 'A' + 10,
+            else => null,
+        };
     }
 
     /// `<selection>;<base64>` after the `52;`. A `?` asks to read the
@@ -4272,4 +4410,41 @@ test "SGR 4:x underline styles and SGR 58/59 underline colour keep Cell at 16 by
     const c2 = t.cellAt(0, 2);
     try testing.expect(!c2.attrs.underline);
     try testing.expectEqual(UnderlineStyle.none, c2.extra.underline_style);
+}
+
+test "OSC 7 decodes file URLs into cwd without allocations" {
+    var t = try testTerm(20, 4);
+    defer t.deinit();
+    t.write("\x1b]7;file://myhost.local/Users/alex/My%20Projects/ztabb\x07");
+    try testing.expectEqualStrings("/Users/alex/My Projects/ztabb", t.cwdSlice());
+
+    // Invalid URLs leave the last known cwd intact.
+    t.write("\x1b]7;not-a-file-url\x07");
+    try testing.expectEqualStrings("/Users/alex/My Projects/ztabb", t.cwdSlice());
+}
+
+test "OSC 133 marks prompt rows for prev/next navigation and command completion" {
+    var t = try testTerm(12, 3);
+    defer t.deinit();
+
+    // Emit three prompts separated by enough output to scroll into history.
+    t.write("\x1b]133;A\x07$ one\r\nout1a\r\nout1b\x1b]133;D;0\x07\r\n");
+    try testing.expect(t.command_done);
+    t.command_done = false;
+    t.write("\x1b]133;A\x07$ two\r\nout2a\r\nout2b\r\n");
+    t.write("\x1b]133;A\x07$ three");
+
+    try testing.expectEqual(@as(u32, 0), t.view_offset);
+    try testing.expect(t.jumpPrevPrompt());
+    const first_jump = t.view_offset;
+    try testing.expect(first_jump > 0);
+
+    try testing.expect(t.jumpPrevPrompt());
+    try testing.expect(t.view_offset > first_jump);
+
+    try testing.expect(t.jumpNextPrompt());
+    try testing.expectEqual(first_jump, t.view_offset);
+
+    try testing.expect(t.jumpNextPrompt());
+    try testing.expectEqual(@as(u32, 0), t.view_offset);
 }

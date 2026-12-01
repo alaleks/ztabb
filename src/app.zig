@@ -617,6 +617,8 @@ pub const App = struct {
             .focus_right => self.focusPane(.right),
             .focus_up => self.focusPane(.up),
             .focus_down => self.focusPane(.down),
+            .prev_prompt => self.jumpPrompt(true),
+            .next_prompt => self.jumpPrompt(false),
             .toggle_theme => {
                 self.theme_kind = theme.toggle(self.theme_kind);
                 self.showToast("theme: {s}", .{self.th().name});
@@ -1239,12 +1241,37 @@ pub const App = struct {
     }
 
     fn focusPane(self: *App, side: panes.Side) void {
+        const tab = self.tabs.active() orelse return;
+        const before = tab.focused;
         self.tabs.focusPane(side);
+        if (tab.focused == before) {
+            if (side == .up) {
+                self.jumpPrompt(true);
+                return;
+            }
+            if (side == .down) {
+                self.jumpPrompt(false);
+                return;
+            }
+        }
         self.clearSelection();
     }
 
+    fn jumpPrompt(self: *App, prev: bool) void {
+        const tab = self.tabs.active() orelse return;
+        const moved = if (prev)
+            tab.active().terminal.jumpPrevPrompt()
+        else
+            tab.active().terminal.jumpNextPrompt();
+        if (moved) self.ui_dirty = true;
+    }
+
     fn newShellTab(self: *App) void {
-        _ = self.tabs.addShell(self.cols, self.rows) catch |err| {
+        const cwd: ?[]const u8 = if (self.tabs.active()) |tab| blk: {
+            const p = tab.active();
+            break :blk if (p.remote == null and p.terminal.cwd_len > 0) p.terminal.cwdSlice() else null;
+        } else null;
+        _ = self.tabs.addShellInDir(self.cols, self.rows, cwd) catch |err| {
             self.showToast("new tab failed: {s}", .{@errorName(err)});
             return;
         };
@@ -1801,6 +1828,8 @@ pub const Action = union(enum) {
     focus_right,
     focus_up,
     focus_down,
+    prev_prompt,
+    next_prompt,
     zoom_in,
     zoom_out,
     zoom_reset,
@@ -1843,6 +1872,8 @@ pub fn shortcutFor(key: u32, mods: u16) ?Action {
         sdl.SDLK_RIGHT => .focus_right,
         sdl.SDLK_UP => .focus_up,
         sdl.SDLK_DOWN => .focus_down,
+        sdl.SDLK_PAGEUP => .prev_prompt,
+        sdl.SDLK_PAGEDOWN => .next_prompt,
         sdl.SDLK_Y => .toggle_theme,
         sdl.SDLK_L => .toggle_highlight,
         sdl.SDLK_LEFTBRACKET => .prev_tab,
