@@ -115,53 +115,116 @@ pub const TabBar = struct {
 
 /// Lazy GPU cache for native full-color emoji (2-cell wide) and fallback
 /// Unicode glyphs (CJK, rare symbols) rasterized via CoreText on macOS.
+/// Uses a fixed open-addressing table with backward-shift deletion and
+/// O(1) clock (second-chance LRU) eviction — zero heap allocations and no
+/// full-cache wipes under emoji/CJK churn.
 const DynamicCache = struct {
     const COLS: u32 = 16;
     const SLOTS: u16 = 256;
     const TABLE: usize = 512;
-    const EMPTY: u32 = 0xFFFF_FFFF;
+    const EMPTY_KEY: u32 = 0xFFFF_FFFF;
+    const EMPTY_SLOT: u16 = 0xFFFF;
 
-    keys: [TABLE]u32 = @splat(EMPTY),
-    slots: [TABLE]u16 = @splat(0),
-    kinds: [TABLE]macos.RasterKind = @splat(.none),
+    /// Hash table mapping key -> slot index (`EMPTY_SLOT` when vacant).
+    table: [TABLE]u16 = @splat(EMPTY_SLOT),
+    slot_keys: [SLOTS]u32 = @splat(EMPTY_KEY),
+    slot_kinds: [SLOTS]macos.RasterKind = @splat(.none),
+    slot_ref: [SLOTS]bool = @splat(false),
     used: u16 = 0,
+    clock_hand: u16 = 0,
 
     const Lookup = struct {
         slot: u16,
         kind: macos.RasterKind,
         fresh: bool,
-        table_idx: usize,
     };
 
     fn clear(self: *DynamicCache) void {
-        @memset(&self.keys, EMPTY);
+        @memset(&self.table, EMPTY_SLOT);
+        @memset(&self.slot_keys, EMPTY_KEY);
+        @memset(&self.slot_kinds, .none);
+        @memset(&self.slot_ref, false);
         self.used = 0;
+        self.clock_hand = 0;
     }
 
     fn keyFor(cp: u21, wide: bool) u32 {
         return (@as(u32, @intFromBool(wide)) << 21) | cp;
     }
 
-    fn lookup(self: *DynamicCache, cp: u21, wide: bool) Lookup {
-        const key = keyFor(cp, wide);
-        var idx: usize = (@as(usize, key) *% 2654435761) & (TABLE - 1);
+    fn hash(key: u32) usize {
+        return (@as(usize, key) *% 2654435761) & (TABLE - 1);
+    }
+
+    fn setKind(self: *DynamicCache, slot: u16, kind: macos.RasterKind) void {
+        self.slot_kinds[slot] = kind;
+    }
+
+    fn removeKey(self: *DynamicCache, key: u32) void {
+        var idx = hash(key);
         while (true) : (idx = (idx + 1) & (TABLE - 1)) {
-            if (self.keys[idx] == key) {
-                return .{ .slot = self.slots[idx], .kind = self.kinds[idx], .fresh = false, .table_idx = idx };
-            }
-            if (self.keys[idx] == EMPTY) {
-                if (self.used == SLOTS) {
-                    self.clear();
-                    return self.lookup(cp, wide);
-                }
-                const s = self.used;
-                self.used += 1;
-                self.keys[idx] = key;
-                self.slots[idx] = s;
-                self.kinds[idx] = .none;
-                return .{ .slot = s, .kind = .none, .fresh = true, .table_idx = idx };
+            const s = self.table[idx];
+            if (s == EMPTY_SLOT) return;
+            if (self.slot_keys[s] == key) break;
+        }
+        // Backward-shift deletion keeps probe chains compact without tombstones.
+        var hole = idx;
+        var cur = (hole + 1) & (TABLE - 1);
+        while (true) : (cur = (cur + 1) & (TABLE - 1)) {
+            const s = self.table[cur];
+            if (s == EMPTY_SLOT) break;
+            const ideal = hash(self.slot_keys[s]);
+            const dist_cur = (cur -% ideal) & (TABLE - 1);
+            const dist_hole = (hole -% ideal) & (TABLE - 1);
+            if (dist_hole < dist_cur) {
+                self.table[hole] = s;
+                hole = cur;
             }
         }
+        self.table[hole] = EMPTY_SLOT;
+    }
+
+    fn evictSlot(self: *DynamicCache) u16 {
+        while (true) {
+            const hand = self.clock_hand;
+            self.clock_hand = @intCast((@as(usize, hand) + 1) % SLOTS);
+            if (self.slot_ref[hand]) {
+                self.slot_ref[hand] = false;
+                continue;
+            }
+            const old_key = self.slot_keys[hand];
+            if (old_key != EMPTY_KEY) self.removeKey(old_key);
+            return hand;
+        }
+    }
+
+    fn insertIntoTable(self: *DynamicCache, key: u32, slot: u16) void {
+        var idx = hash(key);
+        while (self.table[idx] != EMPTY_SLOT) : (idx = (idx + 1) & (TABLE - 1)) {}
+        self.table[idx] = slot;
+    }
+
+    fn lookup(self: *DynamicCache, cp: u21, wide: bool) Lookup {
+        const key = keyFor(cp, wide);
+        var idx = hash(key);
+        while (true) : (idx = (idx + 1) & (TABLE - 1)) {
+            const s = self.table[idx];
+            if (s == EMPTY_SLOT) break;
+            if (self.slot_keys[s] == key) {
+                self.slot_ref[s] = true;
+                return .{ .slot = s, .kind = self.slot_kinds[s], .fresh = false };
+            }
+        }
+        const slot: u16 = if (self.used < SLOTS) blk: {
+            const s = self.used;
+            self.used += 1;
+            break :blk s;
+        } else self.evictSlot();
+        self.slot_keys[slot] = key;
+        self.slot_kinds[slot] = .none;
+        self.slot_ref[slot] = true;
+        self.insertIntoTable(key, slot);
+        return .{ .slot = slot, .kind = .none, .fresh = true };
     }
 };
 
@@ -367,7 +430,7 @@ pub const Renderer = struct {
             var px: [macos.MAX_RASTER_PIXELS]u32 = undefined;
             const font_px: f32 = @floatFromInt(self.points * self.density);
             kind = macos.rasterizeGlyph(cp, glyph_w, slot_h, font_px, wide, self.light_glyphs, &px);
-            self.wide_cache.kinds[hit.table_idx] = kind;
+            self.wide_cache.setKind(hit.slot, kind);
             if (kind != .none) {
                 const rect = sdl.Rect{
                     .x = @intCast(sx),
@@ -614,7 +677,9 @@ pub const Renderer = struct {
         self.drawPane(t, th, .{ .x = 0, .y = 0, .w = t.cols, .h = t.rows }, top, hl, sel);
     }
 
-    /// Draws one pane's grid at its place in the tab.
+    /// Draws one pane's grid at its place in the tab in three GPU-friendly
+    /// passes (backgrounds, glyphs, decorations) so fills never split texture
+    /// batches across rows or underlined runs.
     pub fn drawPane(
         self: *Renderer,
         t: *const term.Terminal,
@@ -629,18 +694,15 @@ pub const Renderer = struct {
         const left = self.padX() + @as(f32, @floatFromInt(rect.x)) * cw;
         const origin = top + self.padY() + @as(f32, @floatFromInt(rect.y)) * ch;
 
+        // Pass 1: backgrounds across the whole pane, merging horizontal runs
+        // of one colour into a single fill call.
         for (0..t.rows) |ri| {
             const row: u32 = @intCast(ri);
             const cells = t.viewRow(row);
             const y = origin + @as(f32, @floatFromInt(row)) * ch;
-
-            // Background first, merging horizontal runs of one colour so a
-            // full-width bar costs one draw call instead of `cols` of them.
-            var run_start: u32 = 0;
-            // A selection counts rows over the whole buffer, not the viewport,
-            // so that scrolling moves the view across it rather than dragging
-            // it along.
             const abs_row = t.absRow(row);
+
+            var run_start: u32 = 0;
             var run_color: u32 = if (sel != null and sel.?.contains(abs_row, 0))
                 th.selection
             else
@@ -666,17 +728,24 @@ pub const Renderer = struct {
                 run_start = c;
                 run_color = color;
             }
+        }
 
-            // Glyphs, batched by colour and weight: the colour mod is what
-            // breaks SDL's batching, so it is set once per run rather than
-            // once per cell. Adjacent punctuation matching a JetBrains Mono
-            // ligature renders through the same cache as per-cell slices.
-            var bound_tex: ?*sdl.Texture = null;
-            var bound_color: u32 = 0;
+        // Pass 2: glyphs across the whole pane, preserving colour/texture
+        // binding across rows so SDL keeps a single GPU batch for uniform text.
+        var bound_tex: ?*sdl.Texture = null;
+        var bound_color: u32 = 0;
+        var has_decorations = false;
+        for (0..t.rows) |ri| {
+            const row: u32 = @intCast(ri);
+            const cells = t.viewRow(row);
+            const y = origin + @as(f32, @floatFromInt(row)) * ch;
+            const abs_row = t.absRow(row);
             const has_cursor = t.cursor_visible and t.view_offset == 0 and t.cursor_row == row;
+
             var col: u32 = 0;
             while (col < t.cols) {
                 const cell = cells[col];
+                if (cell.attrs.underline or cell.attrs.strike) has_decorations = true;
                 if (cell.ch == ' ' or cell.ch == 0) {
                     col += 1;
                     continue;
@@ -691,7 +760,11 @@ pub const Renderer = struct {
                     const span_w: f32 = if (col + 1 < t.cols) cw * 2 else cw;
                     if (!self.drawDynamicGlyph(cell.ch, true, x, y, span_w, ch, fg)) {
                         if (glyphSrc(tex, self.cacheFor(bold), cell.ch, self.light_glyphs)) |src| {
-                            sdl.setTextureColorMod(tex, fg);
+                            if (bound_tex != tex or bound_color != fg) {
+                                sdl.setTextureColorMod(tex, fg);
+                                bound_tex = tex;
+                                bound_color = fg;
+                            }
                             const dst = sdl.FRect{
                                 .x = @round(x + (span_w - cw) / 2),
                                 .y = y,
@@ -700,10 +773,9 @@ pub const Renderer = struct {
                             };
                             sdl.renderTexture(self.r, tex, &src, &dst);
                         }
+                    } else {
+                        bound_tex = null;
                     }
-                    bound_tex = null;
-                    if (cell.attrs.underline) self.fill(x, y + ch - self.hairline(), span_w, self.hairline(), fg);
-                    if (cell.attrs.strike) self.fill(x, y + ch / 2, span_w, self.hairline(), fg);
                     col += 1;
                     continue;
                 }
@@ -712,8 +784,6 @@ pub const Renderer = struct {
                 // showing the replacement square.
                 if (font.indexOf(cell.ch) == null and self.drawDynamicGlyph(cell.ch, false, x, y, cw, ch, fg)) {
                     bound_tex = null;
-                    if (cell.attrs.underline) self.fill(x, y + ch - self.hairline(), cw, self.hairline(), fg);
-                    if (cell.attrs.strike) self.fill(x, y + ch / 2, cw, self.hairline(), fg);
                     col += 1;
                     continue;
                 }
@@ -745,18 +815,11 @@ pub const Renderer = struct {
                             }
                             var k: u32 = 0;
                             while (k < lig.len) : (k += 1) {
+                                const peer = cells[col + k];
+                                if (peer.attrs.underline or peer.attrs.strike) has_decorations = true;
                                 const lx = left + @as(f32, @floatFromInt(col + k)) * cw;
                                 if (glyphIndexSrc(tex, self.cacheFor(bold), lig.base + k, self.light_glyphs)) |src| {
                                     self.queueGlyph(tex, &src, lx, y);
-                                }
-                                const peer = cells[col + k];
-                                if (peer.attrs.underline) {
-                                    self.fill(lx, y + ch - self.hairline(), cw, self.hairline(), fg);
-                                    bound_tex = null;
-                                }
-                                if (peer.attrs.strike) {
-                                    self.fill(lx, y + ch / 2, cw, self.hairline(), fg);
-                                    bound_tex = null;
                                 }
                             }
                             col += lig.len;
@@ -777,21 +840,76 @@ pub const Renderer = struct {
                 }
 
                 self.queueGlyph(tex, &src, x, y);
-
-                if (cell.attrs.underline) {
-                    self.fill(x, y + ch - self.hairline(), cw, self.hairline(), fg);
-                    bound_tex = null; // the fill reset the batch
-                }
-                if (cell.attrs.strike) {
-                    self.fill(x, y + ch / 2, cw, self.hairline(), fg);
-                    bound_tex = null;
-                }
                 col += 1;
+            }
+        }
+
+        // Pass 3: underline and strikethrough decorations, merged horizontally
+        // into contiguous colour runs so they neither flush glyph batches nor
+        // leave hair-line seams between cells.
+        if (has_decorations) {
+            const hl_h = self.hairline();
+            for (0..t.rows) |ri| {
+                const row: u32 = @intCast(ri);
+                const cells = t.viewRow(row);
+                const y = origin + @as(f32, @floatFromInt(row)) * ch;
+                self.drawDecorationRuns(cells, row, left, y + ch - hl_h, cw, hl_h, th, hl, .underline);
+                self.drawDecorationRuns(cells, row, left, y + ch / 2, cw, hl_h, th, hl, .strike);
             }
         }
 
         self.drawCursor(t, th, origin, left);
         self.drawScrollIndicator(t, th, origin, left);
+    }
+
+    const DecorationKind = enum { underline, strike };
+
+    fn drawDecorationRuns(
+        self: *Renderer,
+        cells: []const term.Cell,
+        row: u32,
+        left: f32,
+        y: f32,
+        cw: f32,
+        h: f32,
+        th: *const theme.Theme,
+        hl: ?HighlightOverlay,
+        kind: DecorationKind,
+    ) void {
+        var col: u32 = 0;
+        while (col < cells.len) {
+            const cell = cells[col];
+            const active = switch (kind) {
+                .underline => cell.attrs.underline,
+                .strike => cell.attrs.strike,
+            };
+            if (!active) {
+                col += 1;
+                continue;
+            }
+            const color = resolveCellFg(cell, col, row, th, hl);
+            const start = col;
+            var span: u32 = if (cell.attrs.wide and col + 1 < cells.len) 2 else 1;
+            col += span;
+            while (col < cells.len) {
+                const next = cells[col];
+                const next_active = switch (kind) {
+                    .underline => next.attrs.underline,
+                    .strike => next.attrs.strike,
+                };
+                if (!next_active or resolveCellFg(next, col, row, th, hl) != color) break;
+                const step: u32 = if (next.attrs.wide and col + 1 < cells.len) 2 else 1;
+                span += step;
+                col += step;
+            }
+            self.fill(
+                left + @as(f32, @floatFromInt(start)) * cw,
+                y,
+                @as(f32, @floatFromInt(span)) * cw,
+                h,
+                color,
+            );
+        }
     }
 
     /// The rule between two panes.
@@ -2754,4 +2872,36 @@ test "only the hovered tab scrolls, and not while it is connecting" {
     // Nor one still waiting on its connection: the spinner has just taken the
     // room that made it too long.
     try testing.expect(!labelScrolls(true, true, 30, 20));
+}
+
+test "DynamicCache clock eviction keeps hot glyphs without full wipes" {
+    var cache = DynamicCache{};
+    // Fill all 256 slots.
+    for (0..DynamicCache.SLOTS) |i| {
+        const cp: u21 = @intCast(0x1F600 + i);
+        const h = cache.lookup(cp, true);
+        try testing.expect(h.fresh);
+        cache.setKind(h.slot, .color);
+    }
+    // Insert one more to clear reference bits on the first pass, then touch
+    // a hot glyph and insert several more cold ones.
+    const extra = cache.lookup(0x1F900, true);
+    try testing.expect(extra.fresh);
+    cache.setKind(extra.slot, .color);
+
+    const hot_cp: u21 = 0x1F600 + 10;
+    const hot_hit = cache.lookup(hot_cp, true);
+    try testing.expect(!hot_hit.fresh);
+    try testing.expectEqual(macos.RasterKind.color, hot_hit.kind);
+
+    for (1..32) |i| {
+        const cp: u21 = @intCast(0x1F900 + i);
+        const h = cache.lookup(cp, true);
+        try testing.expect(h.fresh);
+        cache.setKind(h.slot, .mono);
+    }
+    // The touched glyph survived eviction while cold ones were reclaimed.
+    const still_hot = cache.lookup(hot_cp, true);
+    try testing.expect(!still_hot.fresh);
+    try testing.expectEqual(hot_hit.slot, still_hot.slot);
 }

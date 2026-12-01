@@ -1437,7 +1437,102 @@ pub const Terminal = struct {
 
     /// Feeds bytes from the pty. Safe to call with a sequence split anywhere.
     pub fn write(self: *Terminal, buf: []const u8) void {
-        for (buf) |byte| self.feed(byte);
+        var i: usize = 0;
+        while (i < buf.len) {
+            if (self.state == .ground and self.utf8_need == 0 and !self.in_zwj) {
+                const consumed = self.writeAsciiRun(buf[i..]);
+                if (consumed > 0) {
+                    i += consumed;
+                    continue;
+                }
+            }
+            self.feed(buf[i]);
+            i += 1;
+        }
+    }
+
+    /// Scans the longest prefix of printable ASCII bytes (`0x20..0x7E`) using
+    /// 16-byte SIMD vectors so bulk output bypasses the per-byte UTF-8 path.
+    fn scanAsciiRun(buf: []const u8) usize {
+        var i: usize = 0;
+        const Vec = @Vector(16, u8);
+        const lo: Vec = @splat(0x20);
+        const hi: Vec = @splat(0x7E);
+        while (i + 16 <= buf.len) {
+            const chunk: Vec = buf[i..][0..16].*;
+            const ok = (chunk >= lo) & (chunk <= hi);
+            if (std.simd.firstIndexOfValue(ok, false)) |stop| {
+                return i + stop;
+            }
+            i += 16;
+        }
+        while (i < buf.len) : (i += 1) {
+            const b = buf[i];
+            if (b < 0x20 or b > 0x7E) break;
+        }
+        return i;
+    }
+
+    /// Writes a contiguous printable ASCII run straight into the cell grid,
+    /// matching `putChar` semantics (pending wrap, autowrap, wide overlaps).
+    fn writeAsciiRun(self: *Terminal, buf: []const u8) usize {
+        if (self.cols == 0) return 0;
+        const run_len = scanAsciiRun(buf);
+        if (run_len == 0) return 0;
+
+        var attrs = self.attrs;
+        attrs.wide = false;
+
+        var pos: usize = 0;
+        while (pos < run_len) {
+            if (self.wrap_pending) {
+                if (self.auto_wrap) {
+                    self.wrapAt(self.cursor_row).* = true;
+                    self.cursor_col = 0;
+                    self.newline();
+                } else {
+                    self.wrap_pending = false;
+                }
+            }
+
+            const c0 = self.cursor_col;
+            const avail: usize = self.cols - c0;
+            const take: usize = @min(run_len - pos, avail);
+            const row_start = self.idx(self.cursor_row, 0);
+            const row_cells = self.cells[row_start .. row_start + self.cols];
+
+            // Clear wide-char partners only at the two edges of the run; any
+            // wide character completely inside `[c0, c0 + take)` is overwritten
+            // in full.
+            if (c0 > 0 and row_cells[c0].ch == 0 and row_cells[c0 - 1].attrs.wide) {
+                row_cells[c0 - 1] = self.blankCell();
+            }
+            const last_col = c0 + @as(u32, @intCast(take)) - 1;
+            if (last_col + 1 < self.cols and row_cells[last_col].attrs.wide and row_cells[last_col + 1].ch == 0) {
+                row_cells[last_col + 1] = self.blankCell();
+            }
+
+            const slice = buf[pos .. pos + take];
+            for (slice, 0..) |b, k| {
+                row_cells[c0 + @as(u32, @intCast(k))] = .{
+                    .ch = b,
+                    .fg = self.fg,
+                    .bg = self.bg,
+                    .attrs = attrs,
+                };
+            }
+
+            self.last_ch = slice[take - 1];
+            if (c0 + @as(u32, @intCast(take)) >= self.cols) {
+                self.cursor_col = self.cols - 1;
+                if (self.auto_wrap) self.wrap_pending = true;
+            } else {
+                self.cursor_col = c0 + @as(u32, @intCast(take));
+            }
+            self.dirty = true;
+            pos += take;
+        }
+        return run_len;
     }
 
     fn feed(self: *Terminal, byte: u8) void {
@@ -3962,4 +4057,38 @@ test "output escape sequences do not yank a scrolled-back viewport to the bottom
     try testing.expectEqual(@as(u32, 2), t.view_offset);
     t.write("\x1b[32mhi\x1b[0m");
     try testing.expectEqual(@as(u32, 2), t.view_offset);
+}
+
+test "ASCII fast path matches byte-by-byte parsing across wraps, wide overlaps and escapes" {
+    const sample =
+        "0123456789abcdefghij\r\n" ++
+        "\xe4\xb8\xad\xe6\x96\x87\x1b[2;2HXY\r\n" ++
+        "\x1b[?7l0123456789ABCDEF\x1b[?7h\r\n" ++
+        "\x1b[31mLong printable ASCII run exceeding sixteen bytes for SIMD!\x1b[0m";
+
+    var fast = try testTerm(12, 6);
+    defer fast.deinit();
+    fast.write(sample);
+
+    var slow = try testTerm(12, 6);
+    defer slow.deinit();
+    for (sample) |b| slow.feed(b);
+
+    try testing.expectEqual(slow.cursor_row, fast.cursor_row);
+    try testing.expectEqual(slow.cursor_col, fast.cursor_col);
+    try testing.expectEqual(slow.wrap_pending, fast.wrap_pending);
+    try testing.expectEqual(slow.last_ch, fast.last_ch);
+    for (0..slow.rows) |r| {
+        const row: u32 = @intCast(r);
+        try testing.expectEqual(slow.wrapAt(row).*, fast.wrapAt(row).*);
+        for (0..slow.cols) |c| {
+            const col: u32 = @intCast(c);
+            const a = slow.cellAt(row, col);
+            const b = fast.cellAt(row, col);
+            try testing.expectEqual(a.ch, b.ch);
+            try testing.expect(a.fg.eql(b.fg));
+            try testing.expect(a.bg.eql(b.bg));
+            try testing.expectEqual(a.attrs, b.attrs);
+        }
+    }
 }
