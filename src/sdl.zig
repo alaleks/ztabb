@@ -250,6 +250,7 @@ extern "c" fn SDL_GetError() [*:0]const u8;
 extern "c" fn SDL_CreateWindow(title: [*:0]const u8, w: c_int, h: c_int, flags: u64) ?*Window;
 extern "c" fn SDL_DestroyWindow(window: ?*Window) void;
 extern "c" fn SDL_CreateRenderer(window: ?*Window, name: ?[*:0]const u8) ?*Renderer;
+extern "c" fn SDL_CreateSoftwareRenderer(surface: ?*Surface) ?*Renderer;
 extern "c" fn SDL_DestroyRenderer(renderer: ?*Renderer) void;
 extern "c" fn SDL_SetRenderVSync(renderer: ?*Renderer, vsync: c_int) bool;
 extern "c" fn SDL_RenderClear(renderer: ?*Renderer) bool;
@@ -351,6 +352,33 @@ pub fn setWindowIcon(win: ?*Window, pixels: []u32, size: i32) void {
 pub fn createRenderer(win: ?*Window) Error!*Renderer {
     return SDL_CreateRenderer(win, null) orelse error.RendererCreationFailed;
 }
+
+/// Offscreen software renderer backed by a caller-owned ARGB8888 pixel buffer.
+/// Used by build-time tooling (e.g. README demo generation) without opening a window.
+pub const SoftwareTarget = struct {
+    surface: *Surface,
+    renderer: *Renderer,
+
+    pub fn init(pixels: []u32, w: i32, h: i32) Error!SoftwareTarget {
+        std.debug.assert(w > 0 and h > 0);
+        std.debug.assert(pixels.len >= @as(usize, @intCast(w)) * @as(usize, @intCast(h)));
+        const surface = SDL_CreateSurfaceFrom(
+            w,
+            h,
+            PIXELFORMAT_ARGB8888,
+            @ptrCast(pixels.ptr),
+            w * 4,
+        ) orelse return error.RendererCreationFailed;
+        errdefer SDL_DestroySurface(surface);
+        const renderer = SDL_CreateSoftwareRenderer(surface) orelse return error.RendererCreationFailed;
+        return .{ .surface = surface, .renderer = renderer };
+    }
+
+    pub fn deinit(self: *SoftwareTarget) void {
+        SDL_DestroyRenderer(self.renderer);
+        SDL_DestroySurface(self.surface);
+    }
+};
 
 pub fn destroyRenderer(r: ?*Renderer) void {
     SDL_DestroyRenderer(r);

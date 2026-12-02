@@ -63,16 +63,25 @@ fn appendChunk(
 ///
 /// Caller owns the returned bytes.
 pub fn encodeArgb(gpa: std.mem.Allocator, pixels: []const u32, size: u32) ![]u8 {
-    std.debug.assert(pixels.len >= size * size);
+    return encodeArgbRect(gpa, pixels, size, size);
+}
+
+/// Encodes `width` x `height` ARGB pixels as an 8-bit RGBA PNG.
+///
+/// Caller owns the returned bytes.
+pub fn encodeArgbRect(gpa: std.mem.Allocator, pixels: []const u32, width: u32, height: u32) ![]u8 {
+    const w: usize = width;
+    const h: usize = height;
+    std.debug.assert(pixels.len >= w * h);
 
     // Raw scanlines, each prefixed with filter type 0 (none).
     var raw: std.ArrayListUnmanaged(u8) = .empty;
     defer raw.deinit(gpa);
-    try raw.ensureTotalCapacity(gpa, size * (size * 4 + 1));
-    for (0..size) |y| {
+    try raw.ensureTotalCapacity(gpa, h * (w * 4 + 1));
+    for (0..h) |y| {
         raw.appendAssumeCapacity(0);
-        for (0..size) |x| {
-            const px = pixels[y * size + x];
+        for (0..w) |x| {
+            const px = pixels[y * w + x];
             raw.appendSliceAssumeCapacity(&.{
                 @truncate(px >> 16),
                 @truncate(px >> 8),
@@ -104,8 +113,8 @@ pub fn encodeArgb(gpa: std.mem.Allocator, pixels: []const u32, size: u32) ![]u8 
     try out.appendSlice(gpa, &.{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
 
     var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], size, .big);
-    std.mem.writeInt(u32, ihdr[4..8], size, .big);
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
     ihdr[8] = 8; // bit depth
     ihdr[9] = 6; // colour type: RGBA
     ihdr[10] = 0; // deflate
@@ -242,4 +251,15 @@ test "a large image spills into several stored blocks" {
     }
     try testing.expect(blocks > 1);
     try testing.expectEqual(z.len, i + 4);
+}
+
+test "encodeArgbRect records distinct width and height" {
+    const gpa = testing.allocator;
+    const pixels: [6 * 3]u32 = @splat(0xFF112233);
+    const png = try encodeArgbRect(gpa, &pixels, 6, 3);
+    defer gpa.free(png);
+
+    const at = std.mem.indexOf(u8, png, "IHDR").? + 4;
+    try testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, png[at..][0..4], .big));
+    try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, png[at + 4 ..][0..4], .big));
 }

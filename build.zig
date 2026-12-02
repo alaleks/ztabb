@@ -173,6 +173,36 @@ pub fn build(b: *std.Build) void {
     logo_gif.step.dependOn(&run_mklogo.step);
     b.step("logo", "Render .github/logo.gif").dependOn(&logo_gif.step);
 
+    const mkdemo_mod = mod(b, "tools/mkdemo.zig", target, optimize);
+    mkdemo_mod.addImport("sdl", sdl_mod);
+    mkdemo_mod.addImport("render", render_mod);
+    mkdemo_mod.addImport("term", term_mod);
+    mkdemo_mod.addImport("theme", theme_mod);
+    mkdemo_mod.addImport("tabs", tabs_mod);
+    mkdemo_mod.addImport("panes", panes_mod);
+    mkdemo_mod.addImport("icons", icons_mod);
+    mkdemo_mod.addImport("png", png_mod);
+    const mkdemo = b.addExecutable(.{ .name = "mkdemo", .root_module = mkdemo_mod });
+    const run_mkdemo = b.addRunArtifact(mkdemo);
+    run_mkdemo.addArg("zig-out/demo");
+    const demo_gif = b.addSystemCommand(&.{
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-framerate",
+        "12",
+        "-i",
+        "zig-out/demo/frame-%04d.png",
+        "-vf",
+        "split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle",
+        "-loop",
+        "0",
+        ".github/demo.gif",
+    });
+    demo_gif.step.dependOn(&run_mkdemo.step);
+    b.step("demo", "Render .github/demo.gif").dependOn(&demo_gif.step);
+
     const bundle = b.addSystemCommand(&.{ "sh", "tools/bundle.sh" });
     bundle.step.dependOn(&iconutil.step);
     bundle.step.dependOn(b.getInstallStep());
