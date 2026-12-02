@@ -74,7 +74,7 @@ Grab a build from the [latest release](https://github.com/alaleks/ztabb/releases
 Most terminals force a trade-off: Electron apps feel friendly out of the box but burn 400+ MB of RAM and spin up 5 processes; minimal native terminals are fast but ask you to wire up fonts, themes, tmux, and an SSH manager yourself. **ztabb** gives you the practical everyday tools in one tiny native executable.
 
 - **Looks sharp on first launch** — JetBrains Mono with programming ligatures, pixel-snapped procedural box-drawing, Powerline glyphs, and WCAG-checked dark & light themes are built in. Press `Cmd+Y` to toggle themes live — text already on screen recolours instantly.
-- **Tabs & splits without tmux** — split in any direction (`Cmd+D` / `Cmd+E`), inherit the current working directory (`OSC 7`), move focus with arrows, dim unfocused panes with a hollow cursor, spot background tab activity or finished commands via subtle badges, and jump straight between prompts (`OSC 133`).
+- **Tabs & splits without tmux** — split in any direction (`Cmd+D` / `Cmd+E`), drag split dividers with the mouse (double-click to reset 50/50) or resize with `Cmd+Alt+←→↑↓`, zoom any pane to full tab (`Cmd+Enter`), inherit the current working directory (`OSC 7`), dim unfocused panes with a hollow cursor, spot background tab activity via subtle badges, and jump straight between prompts (`OSC 133`).
 - **SSH in one keystroke (`Cmd+S`)** — reads `~/.ssh/config` directly and reuses connections via `ControlMaster` multiplexing. When a network drops, ztabb keeps the tab and its scrollback; hit `Enter` to reconnect.
 - **Catch mistakes before hitting Enter** — live syntax highlighting colours commands, flags, strings, paths, and operators as you type (`Cmd+L`), while a multiline paste guard asks for confirmation before an accidental paste runs destructive commands.
 - **Instant search & Command Palette** — press `Cmd+F` for zero-allocation incremental search across scrollback, or `Cmd+P` to trigger any action without memorizing shortcuts.
@@ -128,6 +128,8 @@ The modifier is **Cmd** or **Ctrl+Shift** — both work everywhere. Plain **Ctrl
 | `Cmd+T` / `Cmd+N`           | New tab (inherits current directory)       |
 | `Cmd+D` / `Cmd+E`           | Split right / down (inherits directory)    |
 | `Cmd+←→↑↓`                  | Move between panes (or prompts if 1 pane)  |
+| `Cmd+Alt+←→↑↓`              | Resize active split pane                   |
+| `Cmd+Enter`                 | Zoom / unzoom active pane                  |
 | `Cmd+W`                     | Close pane                                 |
 | `Cmd+1…9`, `Cmd+[` `]`      | Switch tab                                 |
 | `Cmd+S`                     | SSH connections (`~/.ssh/config`)          |
@@ -139,10 +141,12 @@ The modifier is **Cmd** or **Ctrl+Shift** — both work everywhere. Plain **Ctrl
 | `Cmd+C` / `Cmd+V`           | Copy / paste                               |
 
 **Mouse & tips:**
+- **Drag a split divider** to resize panes; **double-click** a divider to reset 50/50.
+- **Scroll** over any pane — unfocused panes scroll under the pointer without stealing focus.
 - **Ctrl+C** copies when there is a selection, sends `SIGINT` otherwise.
 - **Double-click** selects a word, **triple-click** selects the whole wrapped line, **Alt+drag** draws a rectangular block selection.
 - **Shift+drag** selects text while a program (Vim, an agent) owns the mouse; **Shift+click** opens links.
-- **Right-click** a pane for copy/paste/split/close, or a tab to close it, all tabs, or tabs to its left/right.
+- **Right-click** a pane for copy/paste/split/zoom/equalize/close, or a tab to close it, all tabs, or tabs to its left/right.
 - Start in light mode directly with `ZTABB_THEME=light ztabb`.
 
 ## Configuration

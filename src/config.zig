@@ -37,6 +37,12 @@ pub const BindAction = enum(u8) {
     next_tab,
     split_right,
     split_down,
+    zoom_pane,
+    equalize_panes,
+    resize_left,
+    resize_right,
+    resize_up,
+    resize_down,
     focus_left,
     focus_right,
     focus_up,
@@ -55,6 +61,7 @@ pub const BindAction = enum(u8) {
 pub const BindKey = union(enum) {
     none,
     char: u8,
+    enter,
     up,
     down,
     left,
@@ -349,6 +356,14 @@ fn parseAction(name: []const u8) ?BindAction {
         .{ .k = "next_tab", .a = .next_tab },
         .{ .k = "split_right", .a = .split_right },
         .{ .k = "split_down", .a = .split_down },
+        .{ .k = "zoom_pane", .a = .zoom_pane },
+        .{ .k = "maximize_pane", .a = .zoom_pane },
+        .{ .k = "equalize_panes", .a = .equalize_panes },
+        .{ .k = "equalize", .a = .equalize_panes },
+        .{ .k = "resize_left", .a = .resize_left },
+        .{ .k = "resize_right", .a = .resize_right },
+        .{ .k = "resize_up", .a = .resize_up },
+        .{ .k = "resize_down", .a = .resize_down },
         .{ .k = "focus_left", .a = .focus_left },
         .{ .k = "focus_right", .a = .focus_right },
         .{ .k = "focus_up", .a = .focus_up },
@@ -379,6 +394,7 @@ pub fn parseBindKey(val: []const u8) ?BindKey {
     }
     if (s.len == 0) return null;
     if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "unbound")) return .none;
+    if (std.ascii.eqlIgnoreCase(s, "enter") or std.ascii.eqlIgnoreCase(s, "return")) return .enter;
     if (std.ascii.eqlIgnoreCase(s, "up")) return .up;
     if (std.ascii.eqlIgnoreCase(s, "down")) return .down;
     if (std.ascii.eqlIgnoreCase(s, "left")) return .left;

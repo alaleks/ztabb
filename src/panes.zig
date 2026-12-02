@@ -14,6 +14,7 @@ const std = @import("std");
 /// Panes per tab. Eight is already more than fits a screen legibly, and the
 /// fixed bound keeps the tree in the tab rather than on the heap.
 pub const MAX_PANES: usize = 8;
+pub const MAX_DIVIDERS: usize = MAX_PANES - 1;
 const MAX_NODES: usize = MAX_PANES * 2 - 1;
 
 /// The cells a pane is never shrunk below. A pane narrower than this cannot
@@ -48,6 +49,19 @@ pub const Rect = struct {
         return x >= self.x and x < self.x + self.w and
             y >= self.y and y < self.y + self.h;
     }
+};
+
+/// A divider between two sibling subtrees.
+pub const Divider = struct {
+    /// Branch node index in `Tree.nodes` whose `ratio` this divider controls.
+    node: u8,
+    /// Split direction of the branch (`.horizontal` = side-by-side panes, so a
+    /// vertical divider line; `.vertical` = stacked panes, so a horizontal line).
+    dir: Dir,
+    /// Gap rectangle in terminal cells.
+    rect: Rect,
+    /// Total area belonging to the parent branch in cells.
+    parent_area: Rect,
 };
 
 const Node = union(enum) {
@@ -268,6 +282,201 @@ pub const Tree = struct {
             if (!r.isEmpty() and r.contains(x, y)) return @intCast(i);
         }
         return null;
+    }
+
+    /// Collects every active split divider in the tree, paired with the branch
+    /// node that owns it.
+    pub fn dividers(self: *const Tree, area: Rect, out: []Divider) []Divider {
+        var n: usize = 0;
+        self.collectDividers(self.root, area, out, &n);
+        return out[0..n];
+    }
+
+    fn collectDividers(self: *const Tree, node: u8, area: Rect, out: []Divider, n: *usize) void {
+        switch (self.nodes[node]) {
+            .free, .leaf => {},
+            .branch => |b| {
+                const parts = halve(area, b.dir, b.ratio);
+                if (n.* < out.len and !parts.first.isEmpty() and !parts.second.isEmpty()) {
+                    const rect: Rect = switch (b.dir) {
+                        .horizontal => .{
+                            .x = parts.first.x + parts.first.w,
+                            .y = area.y,
+                            .w = GAP,
+                            .h = area.h,
+                        },
+                        .vertical => .{
+                            .x = area.x,
+                            .y = parts.first.y + parts.first.h,
+                            .w = area.w,
+                            .h = GAP,
+                        },
+                    };
+                    out[n.*] = .{
+                        .node = node,
+                        .dir = b.dir,
+                        .rect = rect,
+                        .parent_area = area,
+                    };
+                    n.* += 1;
+                }
+                self.collectDividers(b.first, parts.first, out, n);
+                self.collectDividers(b.second, parts.second, out, n);
+            },
+        }
+    }
+
+    fn minCols(self: *const Tree, node: u8) u32 {
+        return switch (self.nodes[node]) {
+            .free => 0,
+            .leaf => MIN_COLS,
+            .branch => |b| switch (b.dir) {
+                .horizontal => self.minCols(b.first) + GAP + self.minCols(b.second),
+                .vertical => @max(self.minCols(b.first), self.minCols(b.second)),
+            },
+        };
+    }
+
+    fn minRows(self: *const Tree, node: u8) u32 {
+        return switch (self.nodes[node]) {
+            .free => 0,
+            .leaf => MIN_ROWS,
+            .branch => |b| switch (b.dir) {
+                .horizontal => @max(self.minRows(b.first), self.minRows(b.second)),
+                .vertical => self.minRows(b.first) + GAP + self.minRows(b.second),
+            },
+        };
+    }
+
+    fn areaOfNode(self: *const Tree, cur: u8, target: u8, area: Rect) ?Rect {
+        if (cur == target) return area;
+        return switch (self.nodes[cur]) {
+            .free, .leaf => null,
+            .branch => |b| {
+                const parts = halve(area, b.dir, b.ratio);
+                return self.areaOfNode(b.first, target, parts.first) orelse
+                    self.areaOfNode(b.second, target, parts.second);
+            },
+        };
+    }
+
+    /// Moves branch `node`'s divider so its first child ends near `pos_cells`
+    /// along the split axis, clamped so no descendant shrinks below `MIN_COLS`
+    /// or `MIN_ROWS`. Returns true when the split ratio changed.
+    pub fn resizeNodeAt(self: *Tree, node: u8, area: Rect, pos_cells: f32) bool {
+        if (node >= MAX_NODES) return false;
+        const b = switch (self.nodes[node]) {
+            .branch => |*br| br,
+            else => return false,
+        };
+        const parent = self.areaOfNode(self.root, node, area) orelse return false;
+        const usable: u32 = switch (b.dir) {
+            .horizontal => if (parent.w > GAP) parent.w - GAP else return false,
+            .vertical => if (parent.h > GAP) parent.h - GAP else return false,
+        };
+        const min_first = switch (b.dir) {
+            .horizontal => self.minCols(b.first),
+            .vertical => self.minRows(b.first),
+        };
+        const min_second = switch (b.dir) {
+            .horizontal => self.minCols(b.second),
+            .vertical => self.minRows(b.second),
+        };
+        if (min_first + min_second > usable) return false;
+
+        const origin: f32 = @floatFromInt(switch (b.dir) {
+            .horizontal => parent.x,
+            .vertical => parent.y,
+        });
+        const max_first = usable - min_second;
+        const raw = pos_cells - origin - @as(f32, @floatFromInt(GAP)) * 0.5;
+        const clamped = std.math.clamp(
+            raw,
+            @as(f32, @floatFromInt(min_first)),
+            @as(f32, @floatFromInt(max_first)),
+        );
+        const next_ratio = clamped / @as(f32, @floatFromInt(usable));
+        if (@abs(next_ratio - b.ratio) < 0.0005) return false;
+        b.ratio = next_ratio;
+        return true;
+    }
+
+    /// Resets a single branch back to an even 50/50 split (used on double-click
+    /// of a divider). Returns true when the ratio changed.
+    pub fn resetRatio(self: *Tree, node: u8) bool {
+        if (node >= MAX_NODES) return false;
+        switch (self.nodes[node]) {
+            .branch => |*b| {
+                if (@abs(b.ratio - 0.5) < 0.0005) return false;
+                b.ratio = 0.5;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn axisWeight(self: *const Tree, node: u8, dir: Dir) u32 {
+        return switch (self.nodes[node]) {
+            .free => 0,
+            .leaf => 1,
+            .branch => |b| if (b.dir == dir)
+                self.axisWeight(b.first, dir) + self.axisWeight(b.second, dir)
+            else
+                1,
+        };
+    }
+
+    /// Distributes space evenly across every split in the tree (e.g. three
+    /// side-by-side panes become 1/3 each). Returns true when any ratio changed.
+    pub fn equalize(self: *Tree) bool {
+        var changed = false;
+        for (&self.nodes) |*node| {
+            switch (node.*) {
+                .branch => |*b| {
+                    const w1 = self.axisWeight(b.first, b.dir);
+                    const w2 = self.axisWeight(b.second, b.dir);
+                    const total = w1 + w2;
+                    if (total == 0) continue;
+                    const want = @as(f32, @floatFromInt(w1)) / @as(f32, @floatFromInt(total));
+                    if (@abs(b.ratio - want) >= 0.0005) {
+                        b.ratio = want;
+                        changed = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        return changed;
+    }
+
+    /// Moves the nearest split boundary on the axis of `side` for `pane` by
+    /// `step_cells` in that direction. Returns true when a boundary moved.
+    pub fn resizePane(self: *Tree, pane: u8, side: Side, step_cells: u32, area: Rect) bool {
+        const want_dir: Dir = switch (side) {
+            .left, .right => .horizontal,
+            .up, .down => .vertical,
+        };
+        const leaf = self.findLeaf(pane) orelse return false;
+        var cur = self.parent[leaf];
+        while (cur != NONE) : (cur = self.parent[cur]) {
+            const b = switch (self.nodes[cur]) {
+                .branch => |br| br,
+                else => continue,
+            };
+            if (b.dir != want_dir) continue;
+            const parent = self.areaOfNode(self.root, cur, area) orelse return false;
+            const parts = halve(parent, b.dir, b.ratio);
+            const cur_pos: f32 = switch (b.dir) {
+                .horizontal => @as(f32, @floatFromInt(parts.first.x + parts.first.w)) + @as(f32, @floatFromInt(GAP)) * 0.5,
+                .vertical => @as(f32, @floatFromInt(parts.first.y + parts.first.h)) + @as(f32, @floatFromInt(GAP)) * 0.5,
+            };
+            const delta: f32 = switch (side) {
+                .left, .up => -@as(f32, @floatFromInt(step_cells)),
+                .right, .down => @as(f32, @floatFromInt(step_cells)),
+            };
+            return self.resizeNodeAt(cur, area, cur_pos + delta);
+        }
+        return false;
     }
 };
 
@@ -598,4 +807,72 @@ test "splitting and closing at random never corrupts the layout" {
             }
         }
     }
+}
+
+test "dividers reports one divider per split branch" {
+    var t = Tree.single();
+    const right = try t.split(0, .horizontal, wide);
+    _ = try t.split(right, .vertical, wide);
+
+    var buf: [MAX_DIVIDERS]Divider = undefined;
+    const divs = t.dividers(wide, &buf);
+    try testing.expectEqual(@as(usize, 2), divs.len);
+    try testing.expectEqual(Dir.horizontal, divs[0].dir);
+    try testing.expectEqual(@as(u32, GAP), divs[0].rect.w);
+    try testing.expectEqual(wide.h, divs[0].rect.h);
+    try testing.expectEqual(Dir.vertical, divs[1].dir);
+    try testing.expectEqual(@as(u32, GAP), divs[1].rect.h);
+}
+
+test "resizeNodeAt moves the split and respects nested minimum sizes" {
+    var t = Tree.single();
+    const right = try t.split(0, .horizontal, wide);
+    const far_right = try t.split(right, .horizontal, wide);
+
+    var buf: [MAX_DIVIDERS]Divider = undefined;
+    const divs = t.dividers(wide, &buf);
+    const root_div = divs[0].node;
+
+    // Drag far to the left: left pane must not drop below MIN_COLS.
+    try testing.expect(t.resizeNodeAt(root_div, wide, 2.0));
+    var rects = layoutOf(&t, wide);
+    try testing.expectEqual(MIN_COLS, rects[0].w);
+
+    // Drag far to the right: right subtree holds two side-by-side panes, so
+    // it must keep at least 2*MIN_COLS + GAP.
+    try testing.expect(t.resizeNodeAt(root_div, wide, @floatFromInt(wide.w)));
+    rects = layoutOf(&t, wide);
+    try testing.expect(rects[right].w >= MIN_COLS);
+    try testing.expect(rects[far_right].w >= MIN_COLS);
+    try expectDisjoint(rects, wide);
+
+    // Resetting the divider returns to 50/50.
+    try testing.expect(t.resetRatio(root_div));
+    try testing.expect(!t.resetRatio(root_div));
+}
+
+test "equalize distributes three side-by-side panes into thirds" {
+    var t = Tree.single();
+    const mid = try t.split(0, .horizontal, wide);
+    const right = try t.split(mid, .horizontal, wide);
+
+    try testing.expect(t.equalize());
+    const rects = layoutOf(&t, wide);
+    // 160 cols minus 2 gaps = 158 usable -> 53, 52, 53 (within 1 cell of each other).
+    try testing.expect(@abs(@as(i64, rects[0].w) - @as(i64, rects[mid].w)) <= 1);
+    try testing.expect(@abs(@as(i64, rects[mid].w) - @as(i64, rects[right].w)) <= 1);
+}
+
+test "resizePane nudges the active pane's split boundary along the requested axis" {
+    var t = Tree.single();
+    const right = try t.split(0, .horizontal, wide);
+    const before = layoutOf(&t, wide);
+
+    try testing.expect(t.resizePane(0, .right, 6, wide));
+    const wider = layoutOf(&t, wide);
+    try testing.expect(wider[0].w > before[0].w);
+    try testing.expect(wider[right].w < before[right].w);
+
+    // No vertical split exists yet, so vertical resize is a no-op.
+    try testing.expect(!t.resizePane(0, .down, 4, wide));
 }

@@ -10,6 +10,16 @@ pub const Window = opaque {};
 pub const Renderer = opaque {};
 pub const Texture = opaque {};
 pub const Surface = opaque {};
+pub const Cursor = opaque {};
+
+/// Matches `SDL_SystemCursor` values in SDL3's `SDL_mouse.h`.
+pub const SystemCursor = enum(c_int) {
+    default = 0,
+    text = 1,
+    ew_resize = 7,
+    ns_resize = 8,
+    pointer = 11,
+};
 
 pub const INIT_VIDEO: u32 = 0x20;
 
@@ -283,6 +293,9 @@ extern "c" fn SDL_GetModState() u16;
 extern "c" fn SDL_GetClipboardText() [*:0]u8;
 extern "c" fn SDL_SetClipboardText(text: [*:0]const u8) bool;
 extern "c" fn SDL_OpenURL(url: [*:0]const u8) bool;
+extern "c" fn SDL_CreateSystemCursor(id: SystemCursor) ?*Cursor;
+extern "c" fn SDL_SetCursor(cursor: ?*Cursor) bool;
+extern "c" fn SDL_DestroyCursor(cursor: ?*Cursor) void;
 extern "c" fn SDL_free(mem: ?*anyopaque) void;
 extern "c" fn SDL_GetTicks() u64;
 extern "c" fn SDL_Delay(ms: u32) void;
@@ -532,6 +545,18 @@ pub fn setClipboardText(text: [*:0]const u8) void {
 /// Opens `url` in the system's default handler. Returns false on failure.
 pub fn openURL(url: [*:0]const u8) bool {
     return SDL_OpenURL(url);
+}
+
+pub fn createSystemCursor(id: SystemCursor) ?*Cursor {
+    return SDL_CreateSystemCursor(id);
+}
+
+pub fn setCursor(cursor: ?*Cursor) void {
+    _ = SDL_SetCursor(cursor);
+}
+
+pub fn destroyCursor(cursor: ?*Cursor) void {
+    SDL_DestroyCursor(cursor);
 }
 
 /// The modifier keys held right now. Mouse events do not carry them, and

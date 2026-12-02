@@ -139,6 +139,14 @@ pub const App = struct {
     /// The tab the pointer is resting on, whose name scrolls while it is too
     /// long to sit still.
     hover_tab: ?usize = null,
+    /// Branch node of the split divider currently hovered or being dragged.
+    hover_divider: ?u8 = null,
+    divider_drag: ?DividerDrag = null,
+    cursor_default: ?*sdl.Cursor = null,
+    cursor_text: ?*sdl.Cursor = null,
+    cursor_ew: ?*sdl.Cursor = null,
+    cursor_ns: ?*sdl.Cursor = null,
+    active_cursor: sdl.SystemCursor = .default,
     menu: ?MenuState = null,
     picker: ?Picker = null,
     picker_rows: [ssh.MAX_HOSTS]rnd.HostRow = undefined,
@@ -148,6 +156,11 @@ pub const App = struct {
     paste_confirm_until: u64 = 0,
     paste_confirm_hash: u64 = 0,
     toast: ?Toast = null,
+
+    const DividerDrag = struct {
+        node: u8,
+        dir: panes.Dir,
+    };
 
     const SearchState = struct {
         query: [term.MAX_SEARCH_QUERY]u8 = undefined,
@@ -186,6 +199,8 @@ pub const App = struct {
         .{ .name = "New tab", .shortcut = "Cmd+T", .action = .new_tab },
         .{ .name = "Split right", .shortcut = "Cmd+D", .action = .split_right },
         .{ .name = "Split down", .shortcut = "Cmd+E", .action = .split_down },
+        .{ .name = "Zoom / unzoom pane", .shortcut = "Cmd+Enter", .action = .zoom_pane },
+        .{ .name = "Equalize panes", .shortcut = "", .action = .equalize_panes },
         .{ .name = "Close pane", .shortcut = "Cmd+W", .action = .close_pane },
         .{ .name = "Find in scrollback", .shortcut = "Cmd+F", .action = .find },
         .{ .name = "SSH connections", .shortcut = "Cmd+S", .action = .ssh_picker },
@@ -201,13 +216,27 @@ pub const App = struct {
     };
 
     /// What the right-button menu offers. Ordered as the menu draws them.
-    const MenuItem = enum { copy, paste, split_right, split_down, close_pane, close_tab, close_left, close_right, close_all };
+    const MenuItem = enum {
+        copy,
+        paste,
+        split_right,
+        split_down,
+        zoom_pane,
+        equalize_panes,
+        close_pane,
+        close_tab,
+        close_left,
+        close_right,
+        close_all,
+    };
 
     const menu_labels = [_][]const u8{
         "Copy",
         "Paste",
         "Split right",
         "Split down",
+        "Zoom pane",
+        "Equalize panes",
         "Close pane",
         "Close tab",
         "Close tabs to left",
@@ -217,6 +246,7 @@ pub const App = struct {
     const tab_menu_start = @backingInt(MenuItem.close_tab);
     /// The longest label, in cells, which is what sets the menu's width.
     const menu_cells: u32 = 19;
+    const pane_menu_cells: u32 = 14;
 
     const MenuState = struct {
         x: f32,
@@ -286,6 +316,10 @@ pub const App = struct {
             .theme_kind = theme.fromEnv(),
         };
         app.title_points = title_points;
+        app.cursor_default = sdl.createSystemCursor(.default);
+        app.cursor_text = sdl.createSystemCursor(.text);
+        app.cursor_ew = sdl.createSystemCursor(.ew_resize);
+        app.cursor_ns = sdl.createSystemCursor(.ns_resize);
         app.rebuildTheme();
         if (config.load(io_backend.io())) |cfg| {
             app.applyConfig(cfg, false);
@@ -309,6 +343,10 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         self.tabs.deinit();
         self.hosts.deinit();
+        if (self.cursor_ns) |c| sdl.destroyCursor(c);
+        if (self.cursor_ew) |c| sdl.destroyCursor(c);
+        if (self.cursor_text) |c| sdl.destroyCursor(c);
+        if (self.cursor_default) |c| sdl.destroyCursor(c);
         const r = self.renderer.r;
         self.renderer.deinit();
         sdl.stopTextInput(self.window);
@@ -708,8 +746,16 @@ pub const App = struct {
             .zoom_reset => self.setFontPoints(font.default_points),
             .split_right => self.splitPane(.horizontal),
             .split_down => self.splitPane(.vertical),
+            .zoom_pane => self.toggleZoomPane(),
+            .equalize_panes => self.equalizePanes(),
+            .resize_left => self.resizePaneByKey(.left),
+            .resize_right => self.resizePaneByKey(.right),
+            .resize_up => self.resizePaneByKey(.up),
+            .resize_down => self.resizePaneByKey(.down),
             .close_pane => {
                 self.tabs.closeActivePane() catch {};
+                self.hover_divider = null;
+                self.divider_drag = null;
                 self.clearSelection();
                 if (self.tabs.count == 0) self.running = false;
             },
@@ -822,22 +868,58 @@ pub const App = struct {
                 };
                 self.tabs.switchTo(idx) catch return;
                 self.clearSelection();
+            } else if (self.tabs.active()) |tab| {
+                const cell = self.renderer.cellAtTab(self.chromeH(), x, y);
+                if (tab.paneAt(self.tabs.area, cell.col, cell.row)) |id| {
+                    if (tab.focused != id) {
+                        tab.focused = id;
+                        self.clearSelection();
+                    }
+                }
             }
             self.menu = .{ .x = x, .y = y, .tabs = over_tabs };
+            self.setPointerCursor(.default);
             self.ui_dirty = true;
             return;
         }
 
+        // Left-click on a split divider resizes it (double-click resets 50/50).
+        if (ev.button == sdl.BUTTON_LEFT and y >= self.chromeH()) {
+            if (self.hitActiveDivider(x, y)) |div| {
+                if (ev.clicks >= 2) {
+                    if (self.tabs.resetDivider(div.node)) {
+                        self.clearSelection();
+                        self.showToast("split reset 50/50", .{});
+                    }
+                } else {
+                    self.divider_drag = .{ .node = div.node, .dir = div.dir };
+                    self.hover_divider = div.node;
+                    self.setPointerCursor(if (div.dir == .horizontal) .ew_resize else .ns_resize);
+                    self.ui_dirty = true;
+                }
+                return;
+            }
+        }
+
         // A terminal click first chooses its pane. Mouse-aware programs in a
-        // previously focused pane must not steal a click aimed at a sibling.
+        // previously focused pane must not steal a click aimed at a sibling,
+        // and the first click that switches focus onto a TUI pane focuses it
+        // cleanly without firing an unintended click inside that TUI.
+        var switched_pane = false;
         if (y >= self.chromeH()) {
             const tab = self.tabs.active() orelse return;
             const cell = self.renderer.cellAtTab(self.chromeH(), x, y);
-            if (tab.tree.paneAt(self.tabs.area, cell.col, cell.row)) |id| {
-                tab.focused = id;
+            if (tab.paneAt(self.tabs.area, cell.col, cell.row)) |id| {
+                if (tab.focused != id) {
+                    tab.focused = id;
+                    self.clearSelection();
+                    self.ui_dirty = true;
+                    switched_pane = true;
+                }
             }
         }
         if (self.mouseIsProgrammes(y)) {
+            if (switched_pane) return;
             if (self.reportMouse(ev.button - 1, x, y, true)) {
                 if (ev.button == sdl.BUTTON_LEFT) self.swallowed_press = .{ .x = x, .y = y };
                 return;
@@ -1036,6 +1118,13 @@ pub const App = struct {
         if (was_dragging and ev.button == sdl.BUTTON_LEFT and shiftHeld()) {
             if (self.selection) |sel| if (!sel.active) self.openLinkAt(sel.anchor_row, sel.anchor_col);
         }
+        const was_divider_drag = self.divider_drag != null and ev.button == sdl.BUTTON_LEFT;
+        if (was_divider_drag) {
+            self.divider_drag = null;
+            self.ui_dirty = true;
+            self.updatePointerFeedback(ev.x * self.density, ev.y * self.density);
+            return;
+        }
         const was_tab_drag = self.tab_drag != null and ev.button == sdl.BUTTON_LEFT;
         if (ev.button == sdl.BUTTON_LEFT) self.tab_drag = null;
         self.swallowed_press = null;
@@ -1055,7 +1144,7 @@ pub const App = struct {
     fn menuBox(self: *const App, m: MenuState) rnd.Menu {
         return self.renderer.menuAt(
             m.end() - m.start(),
-            if (m.tabs) menu_cells else 11,
+            if (m.tabs) menu_cells else pane_menu_cells,
             m.x,
             m.y,
             @floatFromInt(self.win_w),
@@ -1073,6 +1162,8 @@ pub const App = struct {
             true,
             tab != null,
             tab != null,
+            many_panes,
+            many_panes,
             many_panes or tab != null,
             tab != null,
             tab != null and self.tabs.active_idx > 0,
@@ -1089,8 +1180,12 @@ pub const App = struct {
             .paste => self.paste(),
             .split_right => self.splitPane(.horizontal),
             .split_down => self.splitPane(.vertical),
+            .zoom_pane => self.toggleZoomPane(),
+            .equalize_panes => self.equalizePanes(),
             .close_pane => {
                 self.tabs.closeActivePane() catch {};
+                self.hover_divider = null;
+                self.divider_drag = null;
                 self.clearSelection();
                 if (self.tabs.count == 0) self.running = false;
             },
@@ -1124,10 +1219,27 @@ pub const App = struct {
             return;
         }
         const hover_scale: f32 = self.density;
-        self.noteHover(ev.x * hover_scale, ev.y * hover_scale);
-
         const mx = ev.x * hover_scale;
         const my = ev.y * hover_scale;
+
+        if (self.divider_drag) |drag| {
+            if (ev.state & sdl.BUTTON_LMASK == 0) {
+                self.divider_drag = null;
+                self.ui_dirty = true;
+                self.updatePointerFeedback(mx, my);
+            } else {
+                const coord = self.renderer.cellCoordAtTab(self.chromeH(), mx, my);
+                const pos = if (drag.dir == .horizontal) coord.col else coord.row;
+                if (self.tabs.resizeDividerAt(drag.node, pos)) {
+                    self.clearSelection();
+                    self.ui_dirty = true;
+                }
+                return;
+            }
+        }
+
+        self.noteHover(mx, my);
+        self.updatePointerFeedback(mx, my);
 
         if (self.tab_drag) |from| {
             if (ev.state & sdl.BUTTON_LMASK == 0) {
@@ -1292,19 +1404,29 @@ pub const App = struct {
         self.wheel_accum -= @floatFromInt(lines);
         self.ui_dirty = true;
 
-        const p = tab.active();
+        // Scroll whichever pane the pointer is over — native macOS/Linux
+        // behaviour — without stealing keyboard focus from the active pane.
+        const scale: f32 = self.density;
+        const mx = ev.mouse_x * scale;
+        const my = ev.mouse_y * scale;
+        const target_id: u8 = if (my >= self.chromeH()) blk: {
+            const cell = self.renderer.cellAtTab(self.chromeH(), mx, my);
+            break :blk tab.paneAt(self.tabs.area, cell.col, cell.row) orelse tab.focused;
+        } else tab.focused;
+        const p = tab.pane(target_id) orelse tab.active();
         const up = lines > 0;
         const count: usize = @intCast(@abs(lines));
 
         // A program that asked for the mouse handles the wheel itself.
         if (p.terminal.mouse.wants()) {
-            const scale: f32 = self.density;
+            var rects: [panes.MAX_PANES]panes.Rect = @splat(.{});
+            tab.layoutRects(self.tabs.area, &rects);
             const at = self.renderer.cellAt(
                 &p.terminal,
-                self.activePaneRect(tab),
+                rects[target_id],
                 self.chromeH(),
-                ev.mouse_x * scale,
-                ev.mouse_y * scale,
+                mx,
+                my,
             );
             var buf: [32]u8 = undefined;
             for (0..count) |_| {
@@ -1348,8 +1470,93 @@ pub const App = struct {
 
     fn activePaneRect(self: *const App, tab: *const tabs_mod.Tab) panes.Rect {
         var rects: [panes.MAX_PANES]panes.Rect = @splat(.{});
-        tab.tree.layout(self.tabs.area, &rects);
+        tab.layoutRects(self.tabs.area, &rects);
         return rects[tab.focused];
+    }
+
+    fn hitActiveDivider(self: *App, x: f32, y: f32) ?panes.Divider {
+        const tab = self.tabs.active() orelse return null;
+        if (tab.isZoomed() or tab.paneCount() <= 1) return null;
+        var divs_buf: [panes.MAX_DIVIDERS]panes.Divider = undefined;
+        const divs = tab.tree.dividers(self.tabs.area, &divs_buf);
+        return self.renderer.hitDivider(divs, self.chromeH(), x, y);
+    }
+
+    fn setPointerCursor(self: *App, kind: sdl.SystemCursor) void {
+        if (self.active_cursor == kind) return;
+        const cur = switch (kind) {
+            .default => self.cursor_default,
+            .text => self.cursor_text,
+            .ew_resize => self.cursor_ew,
+            .ns_resize => self.cursor_ns,
+            .pointer => self.cursor_default,
+        };
+        if (cur) |c| {
+            sdl.setCursor(c);
+            self.active_cursor = kind;
+        }
+    }
+
+    fn updatePointerFeedback(self: *App, x: f32, y: f32) void {
+        if (self.picker != null or self.menu != null) {
+            if (self.hover_divider != null) {
+                self.hover_divider = null;
+                self.ui_dirty = true;
+            }
+            self.setPointerCursor(.default);
+            return;
+        }
+        if (self.divider_drag) |drag| {
+            self.setPointerCursor(if (drag.dir == .horizontal) .ew_resize else .ns_resize);
+            return;
+        }
+        if (y >= self.chromeH()) {
+            if (self.hitActiveDivider(x, y)) |div| {
+                if (self.hover_divider != div.node) {
+                    self.hover_divider = div.node;
+                    self.ui_dirty = true;
+                }
+                self.setPointerCursor(if (div.dir == .horizontal) .ew_resize else .ns_resize);
+                return;
+            }
+        }
+        if (self.hover_divider != null) {
+            self.hover_divider = null;
+            self.ui_dirty = true;
+        }
+        if (y < self.chromeH() or self.mouseIsProgrammes(y)) {
+            self.setPointerCursor(.default);
+        } else {
+            self.setPointerCursor(.text);
+        }
+    }
+
+    fn toggleZoomPane(self: *App) void {
+        if (!self.tabs.toggleZoomActive()) return;
+        self.hover_divider = null;
+        self.divider_drag = null;
+        self.clearSelection();
+        const zoomed = if (self.tabs.active()) |t| t.isZoomed() else false;
+        self.showToast("{s}", .{if (zoomed) "pane zoomed   Cmd+Enter" else "pane unzoomed"});
+    }
+
+    fn equalizePanes(self: *App) void {
+        if (!self.tabs.equalizeActiveTab()) return;
+        self.hover_divider = null;
+        self.divider_drag = null;
+        self.clearSelection();
+        self.showToast("panes equalized", .{});
+    }
+
+    fn resizePaneByKey(self: *App, side: panes.Side) void {
+        const step: u32 = switch (side) {
+            .left, .right => 4,
+            .up, .down => 2,
+        };
+        if (self.tabs.resizeActivePane(side, step)) {
+            self.clearSelection();
+            self.ui_dirty = true;
+        }
     }
 
     fn splitPane(self: *App, dir: panes.Dir) void {
@@ -1361,6 +1568,8 @@ pub const App = struct {
             }});
             return;
         };
+        self.hover_divider = null;
+        self.divider_drag = null;
         self.clearSelection();
     }
 
@@ -1925,10 +2134,11 @@ pub const App = struct {
 
         if (self.tabs.active()) |tab| {
             var rects: [panes.MAX_PANES]panes.Rect = @splat(.{});
-            tab.tree.layout(self.tabs.area, &rects);
+            tab.layoutRects(self.tabs.area, &rects);
 
             var ids: [panes.MAX_PANES]u8 = undefined;
             for (tab.paneIds(&ids)) |id| {
+                if (rects[id].isEmpty()) continue;
                 const p = tab.pane(id) orelse continue;
                 const focused = id == tab.focused;
 
@@ -1957,7 +2167,7 @@ pub const App = struct {
                 p.terminal.dirty = false;
                 if (p.terminal.bell) p.terminal.bell = false;
             }
-            self.drawDividers(tab, rects, bar_h, th_);
+            if (!tab.isZoomed()) self.drawDividers(tab, bar_h, th_);
             self.updateWindowTitle(tab);
         }
 
@@ -2002,40 +2212,19 @@ pub const App = struct {
     /// Prefixing it with the application name produced "ztabb — dir" at the
     /// top of the window, which reads as the app talking about itself. The
     /// name of the program is already on the Dock icon and in the menu bar.
-    /// A rule between neighbouring panes. Drawn from the gaps the layout
-    /// leaves rather than from the tree, so it cannot disagree with it.
+    /// A rule between neighbouring panes, highlighting whichever divider the
+    /// pointer is hovering or dragging.
     fn drawDividers(
         self: *App,
         tab: *tabs_mod.Tab,
-        rects: [panes.MAX_PANES]panes.Rect,
         top: f32,
         th_: *const theme.Theme,
     ) void {
-        var ids: [panes.MAX_PANES]u8 = undefined;
-        for (tab.paneIds(&ids)) |id| {
-            const r = rects[id];
-            // The gap sits to the right of a pane, or below it, whenever a
-            // sibling starts there.
-            for (tab.paneIds(&ids)) |other| {
-                if (other == id) continue;
-                const o = rects[other];
-                if (o.x == r.x + r.w + panes.GAP and o.y < r.y + r.h and r.y < o.y + o.h) {
-                    self.renderer.drawDivider(th_, .{
-                        .x = r.x + r.w,
-                        .y = @max(r.y, o.y),
-                        .w = panes.GAP,
-                        .h = @min(r.y + r.h, o.y + o.h) - @max(r.y, o.y),
-                    }, top, true);
-                }
-                if (o.y == r.y + r.h + panes.GAP and o.x < r.x + r.w and r.x < o.x + o.w) {
-                    self.renderer.drawDivider(th_, .{
-                        .x = @max(r.x, o.x),
-                        .y = r.y + r.h,
-                        .w = @min(r.x + r.w, o.x + o.w) - @max(r.x, o.x),
-                        .h = panes.GAP,
-                    }, top, false);
-                }
-            }
+        var divs_buf: [panes.MAX_DIVIDERS]panes.Divider = undefined;
+        for (tab.tree.dividers(self.tabs.area, &divs_buf)) |d| {
+            const highlighted = (self.divider_drag != null and self.divider_drag.?.node == d.node) or
+                (self.hover_divider != null and self.hover_divider.? == d.node);
+            self.renderer.drawDividerState(th_, d.rect, top, d.dir == .horizontal, highlighted);
         }
     }
 
@@ -2162,6 +2351,12 @@ pub const Action = union(enum) {
     select_tab: usize,
     split_right,
     split_down,
+    zoom_pane,
+    equalize_panes,
+    resize_left,
+    resize_right,
+    resize_up,
+    resize_down,
     close_pane,
     focus_left,
     focus_right,
@@ -2191,6 +2386,7 @@ fn bindKeyMatches(bind_key: config.BindKey, key: u32) bool {
     return switch (bind_key) {
         .none => false,
         .char => |c| key == c,
+        .enter => key == sdl.SDLK_RETURN,
         .up => key == sdl.SDLK_UP,
         .down => key == sdl.SDLK_DOWN,
         .left => key == sdl.SDLK_LEFT,
@@ -2215,6 +2411,12 @@ fn actionFromBind(act: config.BindAction) Action {
         .next_tab => .next_tab,
         .split_right => .split_right,
         .split_down => .split_down,
+        .zoom_pane => .zoom_pane,
+        .equalize_panes => .equalize_panes,
+        .resize_left => .resize_left,
+        .resize_right => .resize_right,
+        .resize_up => .resize_up,
+        .resize_down => .resize_down,
         .focus_left => .focus_left,
         .focus_right => .focus_right,
         .focus_up => .focus_up,
@@ -2244,6 +2446,12 @@ fn bindActionOf(action: Action) ?config.BindAction {
         .next_tab => .next_tab,
         .split_right => .split_right,
         .split_down => .split_down,
+        .zoom_pane => .zoom_pane,
+        .equalize_panes => .equalize_panes,
+        .resize_left => .resize_left,
+        .resize_right => .resize_right,
+        .resize_up => .resize_up,
+        .resize_down => .resize_down,
         .focus_left => .focus_left,
         .focus_right => .focus_right,
         .focus_up => .focus_up,
@@ -2297,12 +2505,14 @@ pub fn shortcutFor(key: u32, mods: u16) ?Action {
         sdl.SDLK_C => .copy_line,
         sdl.SDLK_D => .split_right,
         sdl.SDLK_E => .split_down,
+        sdl.SDLK_RETURN => .zoom_pane,
         // Arrows rather than vim keys: nothing has to be learned to find them,
-        // and the shell still gets the plain arrows.
-        sdl.SDLK_LEFT => .focus_left,
-        sdl.SDLK_RIGHT => .focus_right,
-        sdl.SDLK_UP => .focus_up,
-        sdl.SDLK_DOWN => .focus_down,
+        // and the shell still gets the plain arrows. Adding Alt/Option resizes
+        // the nearest split boundary instead of moving focus.
+        sdl.SDLK_LEFT => if (mods & sdl.KMOD_ALT != 0) .resize_left else .focus_left,
+        sdl.SDLK_RIGHT => if (mods & sdl.KMOD_ALT != 0) .resize_right else .focus_right,
+        sdl.SDLK_UP => if (mods & sdl.KMOD_ALT != 0) .resize_up else .focus_up,
+        sdl.SDLK_DOWN => if (mods & sdl.KMOD_ALT != 0) .resize_down else .focus_down,
         sdl.SDLK_PAGEUP => .prev_prompt,
         sdl.SDLK_PAGEDOWN => .next_prompt,
         sdl.SDLK_Y => .toggle_theme,
@@ -3081,4 +3291,14 @@ test "custom key bindings override defaults and free previous keys" {
     try testing.expect(shortcutForWithBindings(sdl.SDLK_S, sdl.KMOD_LGUI, b) == null);
     // Unmentioned defaults keep working.
     try testing.expectEqual(Action.new_tab, shortcutForWithBindings(sdl.SDLK_T, sdl.KMOD_LGUI, b).?);
+}
+
+test "native pane shortcuts cover zoom and Alt+Arrow resize" {
+    try testing.expectEqual(Action.zoom_pane, shortcutFor(sdl.SDLK_RETURN, sdl.KMOD_LGUI).?);
+    try testing.expectEqual(Action.zoom_pane, shortcutFor(sdl.SDLK_RETURN, sdl.KMOD_LGUI | sdl.KMOD_LSHIFT).?);
+    try testing.expectEqual(Action.zoom_pane, shortcutFor(sdl.SDLK_RETURN, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT).?);
+    try testing.expectEqual(Action.resize_left, shortcutFor(sdl.SDLK_LEFT, sdl.KMOD_LGUI | sdl.KMOD_LALT).?);
+    try testing.expectEqual(Action.resize_right, shortcutFor(sdl.SDLK_RIGHT, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT | sdl.KMOD_LALT).?);
+    try testing.expectEqual(Action.resize_up, shortcutFor(sdl.SDLK_UP, sdl.KMOD_LGUI | sdl.KMOD_LALT).?);
+    try testing.expectEqual(Action.resize_down, shortcutFor(sdl.SDLK_DOWN, sdl.KMOD_LGUI | sdl.KMOD_LALT).?);
 }

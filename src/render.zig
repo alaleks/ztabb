@@ -1236,15 +1236,70 @@ pub const Renderer = struct {
 
     /// The rule between two panes.
     pub fn drawDivider(self: *Renderer, th: *const theme.Theme, rect: panes.Rect, top: f32, vertical: bool) void {
+        self.drawDividerState(th, rect, top, vertical, false);
+    }
+
+    /// The rule between two panes, highlighted when hovered or dragged.
+    pub fn drawDividerState(
+        self: *Renderer,
+        th: *const theme.Theme,
+        rect: panes.Rect,
+        top: f32,
+        vertical: bool,
+        highlighted: bool,
+    ) void {
         const cw: f32 = @floatFromInt(self.cellW());
         const ch: f32 = @floatFromInt(self.cellH());
+        const hair = self.hairline();
+        const thickness = if (highlighted) @max(2.0, hair * 2) else hair;
+        const color = if (highlighted) theme.mix(th.bg, th.ansi[4], 0.80) else th.tab_border;
         const x = self.padX() + @as(f32, @floatFromInt(rect.x)) * cw;
         const y = top + self.padY() + @as(f32, @floatFromInt(rect.y)) * ch;
         if (vertical) {
-            self.fill(x + cw / 2 - self.hairline() / 2, y, self.hairline(), @as(f32, @floatFromInt(rect.h)) * ch, th.tab_border);
+            self.fill(
+                @round(x + cw / 2 - thickness / 2),
+                y,
+                thickness,
+                @as(f32, @floatFromInt(rect.h)) * ch,
+                color,
+            );
         } else {
-            self.fill(x, y + ch / 2 - self.hairline() / 2, @as(f32, @floatFromInt(rect.w)) * cw, self.hairline(), th.tab_border);
+            self.fill(
+                x,
+                @round(y + ch / 2 - thickness / 2),
+                @as(f32, @floatFromInt(rect.w)) * cw,
+                thickness,
+                color,
+            );
         }
+    }
+
+    /// Returns the divider under pixel point `(x, y)`, with a comfortable grab
+    /// tolerance around the hairline so resizing with a mouse feels effortless.
+    pub fn hitDivider(
+        self: *const Renderer,
+        divs: []const panes.Divider,
+        top: f32,
+        x: f32,
+        y: f32,
+    ) ?panes.Divider {
+        return hitDividerInCells(
+            divs,
+            @floatFromInt(self.cellW()),
+            @floatFromInt(self.cellH()),
+            self.padX(),
+            top + self.padY(),
+            x,
+            y,
+        );
+    }
+
+    /// Continuous cell coordinate along the tab grid for mouse divider dragging.
+    pub fn cellCoordAtTab(self: *const Renderer, top: f32, x: f32, y: f32) struct { col: f32, row: f32 } {
+        return .{
+            .col = (x - self.padX()) / @as(f32, @floatFromInt(self.cellW())),
+            .row = (y - top - self.padY()) / @as(f32, @floatFromInt(self.cellH())),
+        };
     }
 
     fn drawCursor(
@@ -1436,8 +1491,9 @@ pub const Renderer = struct {
             const label_x = x + TAB_PAD_CELLS * cw + self.iconDrawSize() + TAB_GAP_CELLS * cw;
             const room = tab_w - (label_x - x) - cw * @as(f32, @floatFromInt(TAB_CLOSE_CELLS));
             // A tab still waiting on its connection keeps a turning mark to
-            // the right of its name, so the label has to give up the room.
-            const spin_room = if (tab.connecting) self.spinnerWidth() else 0;
+            // the right of its name; a zoomed tab keeps a compact focus square.
+            const show_zoom = !tab.connecting and tab.isZoomed();
+            const spin_room = if (tab.connecting or show_zoom) self.spinnerWidth() else 0;
             const budget: u32 = @intFromFloat(@max(0, (room - spin_room) / self.uiCellW()));
             const label_y = self.uiTextY(top, bar_h);
 
@@ -1478,6 +1534,16 @@ pub const Renderer = struct {
                     theme.mix(seat, th.fg, 0.7),
                     step,
                 );
+            } else if (show_zoom) {
+                // Compact hollow accent frame signalling hidden sibling panes.
+                const s = @max(6.0, @round(self.spinnerSize() * 0.8));
+                const zx = @round(label_end + self.spinnerGap());
+                const zy = @round(top + (bar_h - s) / 2);
+                const stroke = @max(1.0, hair);
+                self.fill(zx, zy, s, stroke, th.ansi[4]);
+                self.fill(zx, zy + s - stroke, s, stroke, th.ansi[4]);
+                self.fill(zx, zy, stroke, s, th.ansi[4]);
+                self.fill(zx + s - stroke, zy, stroke, s, th.ansi[4]);
             }
 
             self.drawIcon(
@@ -2502,6 +2568,49 @@ pub fn promptEnd(line: []const u8) ?usize {
     return best;
 }
 
+/// Pure pixel-space divider hit test shared by hover feedback, drag-resize and tests.
+pub fn hitDividerInCells(
+    divs: []const panes.Divider,
+    cw: f32,
+    ch: f32,
+    origin_x: f32,
+    origin_y: f32,
+    x: f32,
+    y: f32,
+) ?panes.Divider {
+    const grab_x = @max(6.0, cw * 0.6);
+    const grab_y = @max(6.0, ch * 0.45);
+    var best: ?panes.Divider = null;
+    var best_dist: f32 = std.math.inf(f32);
+    for (divs) |d| {
+        const dx0 = origin_x + @as(f32, @floatFromInt(d.rect.x)) * cw;
+        const dy0 = origin_y + @as(f32, @floatFromInt(d.rect.y)) * ch;
+        const dw = @as(f32, @floatFromInt(d.rect.w)) * cw;
+        const dh = @as(f32, @floatFromInt(d.rect.h)) * ch;
+        switch (d.dir) {
+            .horizontal => {
+                // Side-by-side panes -> vertical divider line.
+                if (y < dy0 or y >= dy0 + dh) continue;
+                const dist = @abs(x - (dx0 + dw / 2.0));
+                if (dist <= grab_x and dist < best_dist) {
+                    best_dist = dist;
+                    best = d;
+                }
+            },
+            .vertical => {
+                // Stacked panes -> horizontal divider line.
+                if (x < dx0 or x >= dx0 + dw) continue;
+                const dist = @abs(y - (dy0 + dh / 2.0));
+                if (dist <= grab_y and dist < best_dist) {
+                    best_dist = dist;
+                    best = d;
+                }
+            },
+        }
+    }
+    return best;
+}
+
 // -- tests -----------------------------------------------------------------
 
 const testing = std.testing;
@@ -2518,6 +2627,27 @@ test "tab bar gives tabs their preferred width when there is room" {
     try testing.expectEqual(want, bar.tabWidth());
     try testing.expectEqual(@as(f32, 0), bar.tabX(0));
     try testing.expectEqual(want, bar.tabX(1));
+}
+
+test "hitDividerInCells catches pointers within the grab zone around a hairline" {
+    var tree = panes.Tree.single();
+    const area = panes.Rect{ .x = 0, .y = 0, .w = 80, .h = 24 };
+    _ = try tree.split(0, .horizontal, area);
+    var divs_buf: [panes.MAX_DIVIDERS]panes.Divider = undefined;
+    const divs = tree.dividers(area, &divs_buf);
+    try testing.expectEqual(@as(usize, 1), divs.len);
+
+    const cw: f32 = 10;
+    const ch: f32 = 20;
+    const ox: f32 = 10;
+    const oy: f32 = 50;
+    const center_x = ox + (@as(f32, @floatFromInt(divs[0].rect.x)) + 0.5) * cw;
+    const mid_y = oy + 10 * ch;
+
+    try testing.expect(hitDividerInCells(divs, cw, ch, ox, oy, center_x, mid_y) != null);
+    try testing.expect(hitDividerInCells(divs, cw, ch, ox, oy, center_x + 5, mid_y) != null);
+    try testing.expect(hitDividerInCells(divs, cw, ch, ox, oy, center_x + 25, mid_y) == null);
+    try testing.expect(hitDividerInCells(divs, cw, ch, ox, oy, center_x, oy - 10) == null);
 }
 
 test "tabs shrink instead of running off the edge" {

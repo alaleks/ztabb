@@ -125,6 +125,9 @@ pub const Tab = struct {
     slots: [panes.MAX_PANES]?Pane = @splat(null),
     tree: panes.Tree,
     focused: u8 = 0,
+    /// When set, this pane temporarily fills the entire tab while sibling panes
+    /// stay alive in the background (toggled with Cmd+Return / Ctrl+Shift+Return).
+    zoomed: ?u8 = null,
     kind: Kind,
     /// An ssh tab that has not heard from the far end yet.
     ///
@@ -192,6 +195,31 @@ pub const Tab = struct {
 
     pub fn paneCount(self: *const Tab) usize {
         return self.tree.count();
+    }
+
+    pub fn isZoomed(self: *const Tab) bool {
+        return self.zoomed != null;
+    }
+
+    /// Computes each visible pane's cell rectangle, accounting for zoom mode.
+    pub fn layoutRects(self: *const Tab, area: panes.Rect, out: *[panes.MAX_PANES]panes.Rect) void {
+        if (self.zoomed) |z| {
+            out.* = @splat(.{});
+            if (z < panes.MAX_PANES and self.slots[z] != null) {
+                out[z] = area;
+                return;
+            }
+        }
+        self.tree.layout(area, out);
+    }
+
+    /// The visible pane covering cell `(x, y)`, if any.
+    pub fn paneAt(self: *const Tab, area: panes.Rect, x: u32, y: u32) ?u8 {
+        if (self.zoomed) |z| {
+            if (z < panes.MAX_PANES and self.slots[z] != null and area.contains(x, y)) return z;
+            return null;
+        }
+        return self.tree.paneAt(area, x, y);
     }
 
     /// Whether any pane holds output the window has not drawn yet.
@@ -754,6 +782,7 @@ pub const Tabs = struct {
     /// one. Returns its id.
     pub fn splitActive(self: *Tabs, dir: panes.Dir) Error!u8 {
         const tab = self.active() orelse return error.NoTabs;
+        tab.zoomed = null;
         const id = try tab.tree.split(tab.focused, dir, self.area);
         errdefer _ = tab.tree.close(id);
 
@@ -797,7 +826,10 @@ pub const Tabs = struct {
         const survivor = tab.tree.close(id);
         if (survivor) |n| {
             tab.focused = n;
+            if (tab.zoomed == id or tab.paneCount() <= 1) tab.zoomed = null;
             self.layoutTab(tab);
+        } else {
+            tab.zoomed = null;
         }
         return survivor;
     }
@@ -830,22 +862,81 @@ pub const Tabs = struct {
         _ = self.closePane(self.active_idx, tab.focused);
     }
 
-    /// Moves focus to whichever pane lies that way.
+    /// Moves focus to whichever pane lies that way. Unzooms first when a pane
+    /// is maximized so sibling panes become visible again.
     pub fn focusPane(self: *Tabs, side: panes.Side) void {
         const tab = self.active() orelse return;
         if (tab.tree.neighbour(tab.focused, side, self.area)) |target| {
+            if (tab.zoomed != null) {
+                tab.zoomed = null;
+                self.layoutTab(tab);
+            }
             tab.focused = target;
         }
     }
 
-    /// Resizes every pane of a tab to the rectangle the tree gives it.
+    /// Toggles zoom (maximize) on the active pane. Returns true if zoom state changed.
+    pub fn toggleZoomActive(self: *Tabs) bool {
+        const tab = self.active() orelse return false;
+        if (tab.zoomed != null) {
+            tab.zoomed = null;
+            self.layoutTab(tab);
+            return true;
+        }
+        if (tab.paneCount() <= 1) return false;
+        tab.zoomed = tab.focused;
+        self.layoutTab(tab);
+        return true;
+    }
+
+    /// Resizes a split divider to `pos_cells` along its split axis.
+    pub fn resizeDividerAt(self: *Tabs, node: u8, pos_cells: f32) bool {
+        const tab = self.active() orelse return false;
+        if (tab.zoomed != null) return false;
+        if (!tab.tree.resizeNodeAt(node, self.area, pos_cells)) return false;
+        self.layoutTab(tab);
+        return true;
+    }
+
+    /// Resets one split divider back to 50/50.
+    pub fn resetDivider(self: *Tabs, node: u8) bool {
+        const tab = self.active() orelse return false;
+        if (tab.zoomed != null) return false;
+        if (!tab.tree.resetRatio(node)) return false;
+        self.layoutTab(tab);
+        return true;
+    }
+
+    /// Nudges the active pane's nearest split boundary along `side`.
+    pub fn resizeActivePane(self: *Tabs, side: panes.Side, step_cells: u32) bool {
+        const tab = self.active() orelse return false;
+        if (tab.zoomed != null) return false;
+        if (!tab.tree.resizePane(tab.focused, side, step_cells, self.area)) return false;
+        self.layoutTab(tab);
+        return true;
+    }
+
+    /// Equalizes all split ratios in the active tab.
+    pub fn equalizeActiveTab(self: *Tabs) bool {
+        const tab = self.active() orelse return false;
+        const was_zoomed = tab.zoomed != null;
+        tab.zoomed = null;
+        const changed = tab.tree.equalize();
+        if (!was_zoomed and !changed) return false;
+        self.layoutTab(tab);
+        return true;
+    }
+
+    /// Resizes every visible pane of a tab to its rectangle, skipping panes
+    /// whose dimensions did not change so dragging a divider does not spam SIGWINCH.
     fn layoutTab(self: *Tabs, tab: *Tab) void {
         var rects: [panes.MAX_PANES]panes.Rect = @splat(.{});
-        tab.tree.layout(self.area, &rects);
+        tab.layoutRects(self.area, &rects);
         for (&tab.slots, 0..) |*slot, i| {
             const p = if (slot.*) |*v| v else continue;
             const r = rects[i];
             if (r.isEmpty()) continue;
+            if (p.terminal.cols == r.w and p.terminal.rows == r.h) continue;
             p.terminal.resize(r.w, r.h) catch continue;
             p.pty.resize(
                 @intCast(@min(r.w, std.math.maxInt(u16))),
@@ -1709,4 +1800,31 @@ test "reconnect leaves a live pane alone" {
     try tabs.reconnectActive();
     try testing.expectEqual(before.cols, tabs.items[0].active().pty.cols);
     try testing.expect(!tabs.items[0].connecting);
+}
+
+test "toggleZoomActive maximizes one pane and unzooms cleanly on focus switch" {
+    var tabs = Tabs.init(testing.allocator);
+    defer tabs.deinit();
+    tabs.area = .{ .x = 0, .y = 0, .w = 120, .h = 30 };
+    _ = try addTestTab(&tabs, "work", 120, 30);
+
+    // Zooming a single pane is a no-op.
+    try testing.expect(!tabs.toggleZoomActive());
+
+    const right = try tabs.splitActive(.horizontal);
+    const tab = tabs.active().?;
+    try testing.expectEqual(right, tab.focused);
+
+    try testing.expect(tabs.toggleZoomActive());
+    try testing.expect(tab.isZoomed());
+    var rects: [panes.MAX_PANES]panes.Rect = @splat(.{});
+    tab.layoutRects(tabs.area, &rects);
+    try testing.expectEqual(tabs.area, rects[right]);
+    try testing.expect(rects[0].isEmpty());
+    try testing.expectEqual(right, tab.paneAt(tabs.area, 5, 5).?);
+
+    // Moving focus to a sibling automatically unzooms so it becomes visible.
+    tabs.focusPane(.left);
+    try testing.expect(!tab.isZoomed());
+    try testing.expectEqual(@as(u8, 0), tab.focused);
 }
