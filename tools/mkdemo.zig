@@ -301,12 +301,12 @@ const Demo = struct {
             .ssh_picker => |s| {
                 var rows_buf: [ssh_hosts.len]rnd.HostRow = undefined;
                 const rows = filterRows(&ssh_hosts, s.query, &rows_buf);
-                self.renderer.drawHostPicker(rows, s.selected, s.query, self.th, width, height);
+                self.renderer.drawHostPicker(rows, s.selected, null, s.query, self.th, width, height);
             },
             .palette => |p| {
                 var rows_buf: [palette_items.len]rnd.HostRow = undefined;
                 const rows = filterRows(&palette_items, p.query, &rows_buf);
-                self.renderer.drawCommandPalette(rows, p.selected, p.query, self.th, width, height);
+                self.renderer.drawCommandPalette(rows, p.selected, null, p.query, self.th, width, height);
             },
         }
 

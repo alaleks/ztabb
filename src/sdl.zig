@@ -266,6 +266,7 @@ extern "c" fn SDL_SetRenderVSync(renderer: ?*Renderer, vsync: c_int) bool;
 extern "c" fn SDL_RenderClear(renderer: ?*Renderer) bool;
 extern "c" fn SDL_RenderPresent(renderer: ?*Renderer) bool;
 extern "c" fn SDL_SetRenderDrawColor(renderer: ?*Renderer, r: u8, g: u8, b: u8, a: u8) bool;
+extern "c" fn SDL_SetRenderDrawBlendMode(renderer: ?*Renderer, blend_mode: u32) bool;
 extern "c" fn SDL_RenderFillRect(renderer: ?*Renderer, rect: ?*const FRect) bool;
 extern "c" fn SDL_RenderTexture(renderer: ?*Renderer, tex: ?*Texture, src: ?*const FRect, dst: ?*const FRect) bool;
 extern "c" fn SDL_CreateTexture(renderer: ?*Renderer, format: u32, access: u32, w: c_int, h: c_int) ?*Texture;
@@ -413,6 +414,10 @@ pub fn renderPresent(r: ?*Renderer) void {
 
 pub fn setRenderDrawColor(r: ?*Renderer, red: u8, green: u8, blue: u8, alpha: u8) void {
     _ = SDL_SetRenderDrawColor(r, red, green, blue, alpha);
+}
+
+pub fn setRenderDrawBlendMode(r: ?*Renderer, mode: u32) void {
+    _ = SDL_SetRenderDrawBlendMode(r, mode);
 }
 
 /// Sets the draw colour from a packed 0xRRGGBB value.

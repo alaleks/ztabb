@@ -53,13 +53,15 @@ const Prim = union(enum) {
             .stroke => |s| segmentDistance(x, y, s.a, s.b) - s.w / 2,
             .disc => |d| std.math.hypot(x - d.c.x, y - d.c.y) - d.r,
             .ring => |r| blk: {
-                // An ellipse has no closed-form distance; scaling the point
-                // into a circle's frame and back is accurate enough at the
-                // sizes an icon is drawn, and keeps the stroke even.
+                // Scale into a circle's frame and normalize by the local
+                // gradient magnitude so non-circular ellipses keep an even
+                // stroke weight around both poles and sides.
                 const k = r.rx / r.ry;
                 const dx = x - r.c.x;
                 const dy = (y - r.c.y) * k;
-                break :blk @abs(std.math.hypot(dx, dy) - r.rx) - r.w / 2;
+                const len = std.math.hypot(dx, dy);
+                const grad = if (len > 1e-6) std.math.hypot(dx, dy * k) / len else 1.0;
+                break :blk @abs(len - r.rx) / @max(grad, 1e-6) - r.w / 2;
             },
             .frame => |f| blk: {
                 const cx = (f.a.x + f.b.x) / 2;
@@ -94,7 +96,7 @@ fn roundedBoxDistance(px: f32, py: f32, hx: f32, hy: f32, radius: f32) f32 {
 /// beside it. Chosen to land on the stem width of the interface face at the
 /// size icons are drawn beside it, so the two read as one piece of typography
 /// rather than as text with pictures next to it.
-const W: f32 = 0.07;
+const W: f32 = 0.08;
 
 const plus_shape = [_]Prim{
     .{ .stroke = .{ .a = p(0.5, 0.23), .b = p(0.5, 0.77), .w = W } },
@@ -111,14 +113,16 @@ const chevron_shape = [_]Prim{
     .{ .stroke = .{ .a = p(0.76, 0.41), .b = p(0.5, 0.65), .w = W } },
 };
 
-/// Two nodes joined by a link: the shape interfaces use for "connected to
-/// something elsewhere", which is what an ssh session is.
-/// A globe: what native interfaces use for "somewhere on the network", which
-/// is what an ssh host is. Rim, meridian and equator in the set's line weight.
+/// A stacked server rack: two clean horizontal blades with status indicators.
+/// Axis-aligned strokes stay razor-sharp at small tab-bar sizes and pair
+/// cleanly with the rounded frame of the local terminal icon.
 const remote_shape = [_]Prim{
-    .{ .ring = .{ .c = p(0.5, 0.5), .rx = 0.36, .ry = 0.36, .w = W } },
-    .{ .ring = .{ .c = p(0.5, 0.5), .rx = 0.16, .ry = 0.36, .w = W } },
-    .{ .stroke = .{ .a = p(0.15, 0.5), .b = p(0.85, 0.5), .w = W } },
+    .{ .frame = .{ .a = p(0.14, 0.16), .b = p(0.86, 0.45), .radius = 0.09, .w = W } },
+    .{ .disc = .{ .c = p(0.29, 0.305), .r = 0.048 } },
+    .{ .stroke = .{ .a = p(0.47, 0.305), .b = p(0.72, 0.305), .w = W } },
+    .{ .frame = .{ .a = p(0.14, 0.55), .b = p(0.86, 0.84), .radius = 0.09, .w = W } },
+    .{ .disc = .{ .c = p(0.29, 0.695), .r = 0.048 } },
+    .{ .stroke = .{ .a = p(0.47, 0.695), .b = p(0.72, 0.695), .w = W } },
 };
 
 /// A screen with a prompt chevron in it.
@@ -144,8 +148,8 @@ fn coverageAt(icon: Icon, x: f32, y: f32, px_size: f32) f32 {
     var d: f32 = std.math.floatMax(f32);
     for (shapeOf(icon)) |prim| d = @min(d, prim.distance(x, y));
 
-    // One pixel of feathering, expressed in unit-square terms.
-    const feather = 1.0 / px_size;
+    // Tight sub-pixel feathering keeps small 1x icons crisp without jagged edges.
+    const feather = 0.85 / px_size;
     return std.math.clamp(0.5 - d / feather, 0, 1);
 }
 
@@ -323,11 +327,7 @@ test "the chevron points down" {
     try testing.expect(lowest_col >= centre - 2 and lowest_col <= centre + 1);
 }
 
-test "the remote icon reads as a globe" {
-    // A globe crossed by a meridian shows four bands of ink a quarter of the
-    // way down -- rim, meridian, meridian, rim -- and one unbroken band across
-    // the equator. Counting bands says the shape is right without pinning the
-    // test to exact pixel positions.
+test "the remote icon reads as two stacked server blades" {
     const size: u32 = 64;
     var buf: [max_size * max_size]u32 = undefined;
     const px = renderIcon(.remote, size, &buf);
@@ -345,11 +345,12 @@ test "the remote icon reads as a globe" {
         }
     }.f;
 
-    try testing.expectEqual(@as(usize, 4), bandsIn(px[(size / 4) * size ..][0..size]));
-    try testing.expectEqual(@as(usize, 1), bandsIn(px[(size / 2) * size ..][0..size]));
-    try testing.expectEqual(@as(usize, 4), bandsIn(px[(size * 3 / 4) * size ..][0..size]));
-
-    // The rim leaves the corners of the box empty, which a filled blob would not.
+    // Upper and lower blades each show left frame, LED dot, vent bar, right frame.
+    try testing.expectEqual(@as(usize, 4), bandsIn(px[(size * 30 / 100) * size ..][0..size]));
+    try testing.expectEqual(@as(usize, 4), bandsIn(px[(size * 70 / 100) * size ..][0..size]));
+    // Clear horizontal gap separates the two blades through the middle.
+    try testing.expectEqual(@as(usize, 0), bandsIn(px[(size / 2) * size ..][0..size]));
+    // Outer margin stays empty.
     try testing.expectEqual(@as(usize, 0), bandsIn(px[2 * size ..][0..size]));
 }
 

@@ -146,10 +146,12 @@ pub const App = struct {
     cursor_text: ?*sdl.Cursor = null,
     cursor_ew: ?*sdl.Cursor = null,
     cursor_ns: ?*sdl.Cursor = null,
+    cursor_pointer: ?*sdl.Cursor = null,
     active_cursor: sdl.SystemCursor = .default,
     menu: ?MenuState = null,
     picker: ?Picker = null,
     picker_rows: [ssh.MAX_HOSTS]rnd.HostRow = undefined,
+    picker_details: [ssh.MAX_HOSTS][128]u8 = undefined,
     picker_host_indices: [ssh.MAX_HOSTS]usize = undefined,
     search: ?SearchState = null,
     /// Pending confirmation for a multiline paste outside bracketed-paste mode.
@@ -180,6 +182,7 @@ pub const App = struct {
     const Picker = struct {
         mode: PickerMode = .ssh,
         selected: usize = 0,
+        hovered: ?usize = null,
         count: usize = 0,
         query: [64]u8 = undefined,
         query_len: usize = 0,
@@ -320,6 +323,7 @@ pub const App = struct {
         app.cursor_text = sdl.createSystemCursor(.text);
         app.cursor_ew = sdl.createSystemCursor(.ew_resize);
         app.cursor_ns = sdl.createSystemCursor(.ns_resize);
+        app.cursor_pointer = sdl.createSystemCursor(.pointer);
         app.rebuildTheme();
         if (config.load(io_backend.io())) |cfg| {
             app.applyConfig(cfg, false);
@@ -343,6 +347,7 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         self.tabs.deinit();
         self.hosts.deinit();
+        if (self.cursor_pointer) |c| sdl.destroyCursor(c);
         if (self.cursor_ns) |c| sdl.destroyCursor(c);
         if (self.cursor_ew) |c| sdl.destroyCursor(c);
         if (self.cursor_text) |c| sdl.destroyCursor(c);
@@ -849,7 +854,7 @@ pub const App = struct {
             if (layout.hitRow(x, y, p.selected)) |i| {
                 self.picker.?.selected = i;
                 self.connectSelected();
-            } else {
+            } else if (!layout.contains(x, y)) {
                 self.closePicker();
             }
             return;
@@ -1222,6 +1227,19 @@ pub const App = struct {
         const mx = ev.x * hover_scale;
         const my = ev.y * hover_scale;
 
+        if (self.picker) |*p| {
+            const layout = self.renderer.picker(
+                self.pickerRows(),
+                @floatFromInt(self.win_w),
+                @floatFromInt(self.win_h),
+            );
+            const was = p.hovered;
+            p.hovered = layout.hitRow(mx, my, p.selected);
+            if (was != p.hovered) self.ui_dirty = true;
+            self.setPointerCursor(if (p.hovered != null) .pointer else .default);
+            return;
+        }
+
         if (self.divider_drag) |drag| {
             if (ev.state & sdl.BUTTON_LMASK == 0) {
                 self.divider_drag = null;
@@ -1388,10 +1406,19 @@ pub const App = struct {
     const WHEEL_LINES: i32 = 3;
 
     fn onWheel(self: *App, ev: sdl.MouseWheelEvent) void {
-        // The wheel belongs to whatever is in front. Neither overlay scrolls
-        // yet, so over one it does nothing rather than scrolling the terminal
-        // hidden behind it.
-        if (self.picker != null or self.menu != null) return;
+        if (self.menu != null) return;
+        if (self.picker) |*p| {
+            if (p.count == 0 or ev.y == 0) return;
+            const step: usize = 1;
+            if (ev.y > 0) {
+                p.selected -|= step;
+            } else {
+                p.selected = @min(p.selected + step, p.count - 1);
+            }
+            p.hovered = null;
+            self.ui_dirty = true;
+            return;
+        }
         const tab = self.tabs.active() orelse return;
         // Accumulate fractional trackpad scroll deltas so slow gestures stay
         // smooth instead of rounding down to zero.
@@ -1489,7 +1516,7 @@ pub const App = struct {
             .text => self.cursor_text,
             .ew_resize => self.cursor_ew,
             .ns_resize => self.cursor_ns,
-            .pointer => self.cursor_default,
+            .pointer => self.cursor_pointer orelse self.cursor_default,
         };
         if (cur) |c| {
             sdl.setCursor(c);
@@ -1761,7 +1788,10 @@ pub const App = struct {
     // -- ssh picker --------------------------------------------------------
 
     fn openPicker(self: *App) void {
-        if (self.picker != null and self.picker.?.mode == .ssh) return;
+        if (self.picker != null and self.picker.?.mode == .ssh) {
+            self.closePicker();
+            return;
+        }
         self.search = null;
         // Refresh ~/.ssh/config so edits made while ztabb is open appear right away.
         if (ssh.load(self.gpa, self.io_backend.io())) |fresh| {
@@ -1770,6 +1800,7 @@ pub const App = struct {
         } else |_| {}
         self.picker = .{ .mode = .ssh };
         self.rebuildPickerRows();
+        self.setPointerCursor(.default);
         if (self.picker.?.count == 0) self.showToast("no hosts in ~/.ssh/config", .{});
     }
 
@@ -1781,11 +1812,30 @@ pub const App = struct {
         self.search = null;
         self.picker = .{ .mode = .palette };
         self.rebuildPickerRows();
+        self.setPointerCursor(.default);
+    }
+
+    fn formatHostDetail(host: ssh.Host, buf: *[128]u8) []const u8 {
+        const has_user = host.user.len > 0;
+        const has_host = host.hostname.len > 0;
+        const has_port = host.port != 22;
+        if (has_user and has_host and has_port) {
+            return std.mem.print(buf, "{s}@{s}:{d}", .{ host.user, host.hostname, host.port }) catch host.hostname;
+        }
+        if (has_user and has_host) {
+            return std.mem.print(buf, "{s}@{s}", .{ host.user, host.hostname }) catch host.hostname;
+        }
+        if (has_host and has_port) {
+            return std.mem.print(buf, "{s}:{d}", .{ host.hostname, host.port }) catch host.hostname;
+        }
+        if (has_host) return host.hostname;
+        return host.user;
     }
 
     fn rebuildPickerRows(self: *App) void {
         const p = &(self.picker.?);
         const query = p.queryText();
+        p.hovered = null;
 
         if (p.mode == .palette) {
             var count: usize = 0;
@@ -1814,7 +1864,7 @@ pub const App = struct {
 
         var count: usize = 0;
         for (hosts, 0..) |h, host_index| {
-            const detail = if (h.hostname.len > 0) h.hostname else h.user;
+            const detail = formatHostDetail(h, &self.picker_details[count]);
             if (query.len > 0 and
                 !containsIgnoreCase(h.alias, query) and
                 !containsIgnoreCase(detail, query) and
@@ -1822,7 +1872,6 @@ pub const App = struct {
 
             self.picker_rows[count] = .{
                 .alias = h.alias,
-                // The arena backing these strings outlives the picker.
                 .detail = detail,
             };
             self.picker_host_indices[count] = host_index;
@@ -2176,6 +2225,7 @@ pub const App = struct {
                 self.renderer.drawCommandPalette(
                     self.pickerRows(),
                     p.selected,
+                    p.hovered,
                     p.queryText(),
                     th_,
                     width,
@@ -2185,6 +2235,7 @@ pub const App = struct {
                 self.renderer.drawHostPicker(
                     self.pickerRows(),
                     p.selected,
+                    p.hovered,
                     p.queryText(),
                     th_,
                     width,

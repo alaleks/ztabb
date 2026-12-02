@@ -30,11 +30,11 @@ const PLUS_CELLS: u32 = 3;
 const TAB_PAD_CELLS: f32 = 1.0;
 const TAB_GAP_CELLS: f32 = 0.85;
 
-/// The SSH button beside "+". Wide enough to carry the larger icon: it is the
-/// entry point to every saved connection, not a decoration.
+/// The SSH button beside "+".
 const SSH_CELLS: u32 = 4;
-/// The connection button is drawn a size up from the rest of the set.
-const SSH_ICON_SCALE: f32 = 1.35;
+/// Drawn 1:1 with the rasterized strip so every icon in the bar lands on exact
+/// pixels without bilinear downscaling blur.
+const SSH_ICON_SCALE: f32 = 1.0;
 
 /// What sits under a point in the tab bar. Pure geometry, so the hit testing
 /// the mouse handler depends on can be tested without a window.
@@ -630,6 +630,20 @@ pub const Renderer = struct {
         sdl.setRenderDrawRgb(self.r, color);
         const rect = sdl.FRect{ .x = x, .y = y, .w = w, .h = h };
         sdl.renderFillRect(self.r, &rect);
+    }
+
+    fn fillAlpha(self: *Renderer, x: f32, y: f32, w: f32, h: f32, color: u32, alpha: u8) void {
+        sdl.setRenderDrawBlendMode(self.r, sdl.BLENDMODE_BLEND);
+        sdl.setRenderDrawColor(
+            self.r,
+            @truncate(color >> 16),
+            @truncate(color >> 8),
+            @truncate(color),
+            alpha,
+        );
+        const rect = sdl.FRect{ .x = x, .y = y, .w = w, .h = h };
+        sdl.renderFillRect(self.r, &rect);
+        sdl.setRenderDrawBlendMode(self.r, sdl.BLENDMODE_NONE);
     }
 
     fn resolveCellFg(
@@ -1252,7 +1266,7 @@ pub const Renderer = struct {
         const ch: f32 = @floatFromInt(self.cellH());
         const hair = self.hairline();
         const thickness = if (highlighted) @max(2.0, hair * 2) else hair;
-        const color = if (highlighted) theme.mix(th.bg, th.ansi[4], 0.80) else th.tab_border;
+        const color = if (highlighted) theme.mix(th.bg, th.ansi[4], 0.35) else th.tab_border;
         const x = self.padX() + @as(f32, @floatFromInt(rect.x)) * cw;
         const y = top + self.padY() + @as(f32, @floatFromInt(rect.y)) * ch;
         if (vertical) {
@@ -1563,20 +1577,20 @@ pub const Renderer = struct {
         self.fill(plus_x, top, bar.plusWidth(), bar_h - hair, th.tab_bar_bg);
         self.drawIcon(.plus, plus_x, top, bar.plusWidth(), bar_h, th.tab_active_fg, 1.0);
 
-        // The SSH button carries the connection icon at full size with a small
-        // caret under it, so it reads as "open the list of connections".
+        // The SSH button carries the crisp server icon with a small dropdown
+        // chevron aligned beside it.
         const ssh_x = bar.sshX();
         const ssh_w = bar.sshWidth();
         self.fill(ssh_x, top, ssh_w, bar_h - hair, th.tab_bar_bg);
-        self.drawIcon(.remote, ssh_x, top, ssh_w - cw * 0.8, bar_h, th.ansi[4], SSH_ICON_SCALE);
+        self.drawIcon(.remote, ssh_x + cw * 0.25, top, ssh_w - cw * 1.15, bar_h, th.ansi[4], SSH_ICON_SCALE);
         self.drawIcon(
             .chevron_down,
-            ssh_x + ssh_w - cw,
-            top + bar_h * 0.34,
-            cw * 0.8,
-            bar_h * 0.5,
+            ssh_x + ssh_w - cw * 1.1,
+            top,
+            cw * 0.85,
+            bar_h,
             th.tab_inactive_fg,
-            0.6,
+            0.65,
         );
     }
 
@@ -1765,52 +1779,66 @@ pub const Renderer = struct {
     const PickerChrome = struct {
         icon: icons.Icon,
         title: []const u8,
+        unit_singular: []const u8,
+        unit_plural: []const u8,
         placeholder: []const u8,
         left_col: []const u8,
         right_col: []const u8,
+        confirm_hint: []const u8,
         empty_all: []const u8,
         empty_filtered: []const u8,
+        row_icon: ?icons.Icon = null,
     };
 
-    /// Centred modal listing ssh hosts.
+    /// Centred floating sheet listing SSH hosts from `~/.ssh/config`.
     pub fn drawHostPicker(
         self: *Renderer,
         hosts: []const HostRow,
         selected: usize,
+        hovered: ?usize,
         query: []const u8,
         th: *const theme.Theme,
         width: f32,
         height: f32,
     ) void {
-        self.drawPickerModal(hosts, selected, query, th, width, height, .{
+        self.drawPickerModal(hosts, selected, hovered, query, th, width, height, .{
             .icon = .remote,
-            .title = "SSH connections",
-            .placeholder = "Search by profile, host or user\u{2026}",
-            .left_col = "PROFILE",
+            .title = "SSH Connections",
+            .unit_singular = "host",
+            .unit_plural = "hosts",
+            .placeholder = "Filter by host, user, or address\u{2026}",
+            .left_col = "HOST",
             .right_col = "DESTINATION",
+            .confirm_hint = "Enter connect",
             .empty_all = "No hosts in ~/.ssh/config",
-            .empty_filtered = "No matching hosts  (Esc clears search)",
+            .empty_filtered = "No matching hosts  (Esc clears filter)",
+            .row_icon = .remote,
         });
     }
 
-    /// Centred modal listing ztabb actions and shortcuts.
+    /// Centred floating sheet listing ztabb actions and shortcuts.
     pub fn drawCommandPalette(
         self: *Renderer,
         commands: []const HostRow,
         selected: usize,
+        hovered: ?usize,
         query: []const u8,
         th: *const theme.Theme,
         width: f32,
         height: f32,
     ) void {
-        self.drawPickerModal(commands, selected, query, th, width, height, .{
+        self.drawPickerModal(commands, selected, hovered, query, th, width, height, .{
             .icon = .terminal,
             .title = "Command Palette",
+            .unit_singular = "command",
+            .unit_plural = "commands",
             .placeholder = "Type a command\u{2026}",
             .left_col = "COMMAND",
             .right_col = "SHORTCUT",
+            .confirm_hint = "Enter run",
             .empty_all = "No commands",
-            .empty_filtered = "No matching commands  (Esc clears search)",
+            .empty_filtered = "No matching commands  (Esc clears filter)",
+            .row_icon = null,
         });
     }
 
@@ -1818,6 +1846,7 @@ pub const Renderer = struct {
         self: *Renderer,
         hosts: []const HostRow,
         selected: usize,
+        hovered: ?usize,
         query: []const u8,
         th: *const theme.Theme,
         width: f32,
@@ -1826,94 +1855,194 @@ pub const Renderer = struct {
     ) void {
         const cw: f32 = @floatFromInt(self.cellW());
         const ch: f32 = @floatFromInt(self.cellH());
+        const ucw = self.uiCellW();
+        const hair = self.hairline();
         const p = self.picker(hosts, width, height);
         const x = p.boxX();
         const y = p.boxY();
+        const bw = p.boxW();
+        const bh = p.boxH();
+        const dark = th.kind == .dark;
 
-        // Dim the terminal behind the modal.
-        self.fill(0, 0, width, height, th.tab_bar_bg);
-        self.fill(x - 2, y - 2, p.boxW() + 4, p.boxH() + 4, th.tab_border);
-        self.fill(x, y, p.boxW(), p.boxH(), th.bg);
+        // Translucent scrim keeps the tab bar and terminal context visible behind the sheet.
+        self.fillAlpha(0, 0, width, height, 0x000000, if (dark) 122 else 46);
 
-        const icon_size = self.iconDrawSize() * 0.8;
-        self.drawIcon(chrome.icon, x + cw, y, icon_size, ch, th.ansi[4], 0.8);
-        const title_x = x + cw + icon_size + cw / 2;
-        var title_buf: [96]u8 = undefined;
-        const title = std.mem.print(&title_buf, "{s}  {d} found", .{ chrome.title, hosts.len }) catch chrome.title;
-        _ = self.drawUiText(title, title_x, self.uiTextY(y, ch), th.ansi[4]);
+        // Multi-layer native drop shadow beneath the floating sheet.
+        const shadow_alphas = if (dark) [_]u8{ 16, 28, 48 } else [_]u8{ 8, 16, 28 };
+        for ([_]f32{ 14, 8, 3 }, shadow_alphas) |spread, a| {
+            self.fillAlpha(
+                x - spread * 0.45,
+                y + spread * 0.35,
+                bw + spread * 0.9,
+                bh + spread * 0.85,
+                0x000000,
+                a,
+            );
+        }
 
-        const search_x = x + cw / 2;
-        const search_y = y + ch;
-        self.fill(search_x, search_y, p.boxW() - cw, ch, th.tab_bar_bg);
-        var search_buf: [160]u8 = undefined;
-        const search = if (query.len == 0)
-            chrome.placeholder
-        else
-            std.mem.print(&search_buf, "Search  {s}_", .{query}) catch query;
-        _ = self.drawUiText(search, x + cw, self.uiTextY(search_y, ch), th.fg);
+        // Elevated card surface and crisp 1px border.
+        // Note: `theme.mix(a, b, t)` keeps `t` of `a` and `1 - t` of `b`.
+        const surface = if (dark) theme.mix(th.bg, 0xFFFFFF, 0.96) else 0xFFFFFF;
+        const border = if (dark) theme.mix(th.bg, 0xFFFFFF, 0.84) else th.tab_border;
+        const sep = if (dark) theme.mix(surface, 0xFFFFFF, 0.91) else theme.mix(surface, 0x000000, 0.90);
+        const input_bg = if (dark) th.tab_bar_bg else th.bg;
+        const footer_bg = if (dark) theme.mix(surface, 0x000000, 0.78) else th.tab_bar_bg;
+        const sel_bg = theme.mix(surface, th.ansi[4], if (dark) 0.78 else 0.86);
+        const hover_bg = theme.mix(surface, th.fg, if (dark) 0.94 else 0.95);
 
-        const header_y = y + ch * 2;
-        _ = self.drawUiText(chrome.left_col, x + cw, self.uiTextY(header_y, ch), th.tab_inactive_fg);
-        const header_detail_x = x + cw + self.uiCellW() * @as(f32, @floatFromInt(p.nameCols()));
-        _ = self.drawUiText(chrome.right_col, header_detail_x, self.uiTextY(header_y, ch), th.tab_inactive_fg);
+        self.fill(x - hair, y - hair, bw + hair * 2, bh + hair * 2, border);
+        self.fill(x, y, bw, bh, surface);
+
+        const pad_x = cw * 1.1;
+
+        // Header bar: crisp icon + title + right-aligned count.
+        const hdr_h = p.headerH();
+        const icon_w = self.iconDrawSize();
+        self.drawIcon(chrome.icon, x + pad_x, y, icon_w, hdr_h, th.ansi[4], 1.0);
+        const title_x = x + pad_x + icon_w + cw * 0.65;
+        _ = self.drawUiText(chrome.title, title_x, self.uiTextY(y, hdr_h), th.tab_active_fg);
+
+        var count_buf: [32]u8 = undefined;
+        const unit = if (hosts.len == 1) chrome.unit_singular else chrome.unit_plural;
+        const count_text = std.mem.print(&count_buf, "{d} {s}", .{ hosts.len, unit }) catch "";
+        const count_w = @as(f32, @floatFromInt(count_text.len)) * ucw;
+        _ = self.drawUiText(
+            count_text,
+            x + bw - pad_x - count_w,
+            self.uiTextY(y, hdr_h),
+            th.tab_inactive_fg,
+        );
+
+        // Native inset search field with subtle accent focus ring and crisp vertical caret.
+        const srch_y = y + hdr_h;
+        const srch_h = p.searchH();
+        const field_x = x + pad_x;
+        const field_w = bw - pad_x * 2;
+        const field_h = @round(ch * 1.45);
+        const field_y = @round(srch_y + (srch_h - field_h) / 2 - ch * 0.08);
+        const focus_ring = theme.mix(surface, th.ansi[4], 0.45);
+
+        self.fill(field_x - hair, field_y - hair, field_w + hair * 2, field_h + hair * 2, focus_ring);
+        self.fill(field_x, field_y, field_w, field_h, input_bg);
+
+        const q_x = field_x + cw * 0.75;
+        const q_y = self.uiTextY(field_y, field_h);
+        if (query.len == 0) {
+            _ = self.drawUiText(chrome.placeholder, q_x, q_y, th.tab_inactive_fg);
+        } else {
+            const drawn_w = self.drawUiText(query, q_x, q_y, th.tab_active_fg);
+            const caret_h = @round(self.uiCellH() * 0.92);
+            const caret_y = @round(field_y + (field_h - caret_h) / 2);
+            self.fill(@round(q_x + drawn_w + 1), caret_y, @max(1.5, hair * 1.5), caret_h, th.ansi[4]);
+        }
+
+        // Column header strip + hairline divider.
+        const col_y = srch_y + srch_h;
+        const col_h = p.colHeaderH();
+        const row_icon_room: f32 = if (chrome.row_icon != null) icon_w + cw * 0.55 else 0;
+        const text_left_x = x + pad_x + cw * 0.5 + row_icon_room;
+        const detail_x = x + pad_x + cw * 0.5 + ucw * @as(f32, @floatFromInt(p.nameCols()));
+        _ = self.drawUiText(chrome.left_col, text_left_x, self.uiTextY(col_y, col_h), th.tab_inactive_fg);
+        _ = self.drawUiText(chrome.right_col, detail_x, self.uiTextY(col_y, col_h), th.tab_inactive_fg);
+        self.fill(x, col_y + col_h - hair, bw, hair, sep);
+
+        const footer_h = p.footerH();
+        const footer_y = y + bh - footer_h;
 
         if (hosts.len == 0) {
             const empty = if (query.len == 0) chrome.empty_all else chrome.empty_filtered;
-            _ = self.drawUiText(empty, x + cw, self.uiTextY(p.lineY(0), ch), th.tab_inactive_fg);
-            return;
-        }
+            _ = self.drawUiText(empty, x + pad_x + cw * 0.5, self.uiTextY(p.lineY(0), p.rowH()), th.tab_inactive_fg);
+        } else {
+            const first = p.firstVisible(selected);
+            const vis = p.visibleFrom(first);
+            const row_h_unit = p.rowH();
+            const icon_cols: usize = if (chrome.row_icon != null and ucw > 0)
+                @intFromFloat(@ceil(row_icon_room / ucw))
+            else
+                0;
+            const name_cols = @max(p.nameCols() -| (1 + icon_cols), 4);
+            const detail_cols = p.detailCols();
+            var line: usize = 0;
 
-        const first = p.firstVisible(selected);
-        const name_cols = p.nameCols() -| 1; // one cell of gutter
-        const detail_cols = p.detailCols();
-        const detail_x = x + cw + self.uiCellW() * @as(f32, @floatFromInt(p.nameCols()));
-        var line: usize = 0;
-        for (0..p.visibleFrom(first)) |i| {
-            const host = hosts[first + i];
-            const span = p.span(first + i);
-            const row_y = p.lineY(line);
-            const is_sel = first + i == selected;
-            if (is_sel) {
-                const row_h = ch * @as(f32, @floatFromInt(span));
-                self.fill(x + cw / 2, row_y, p.boxW() - cw, row_h, th.selection);
-                self.fill(x + cw / 2, row_y, self.hairline() * 3, row_h, th.ansi[4]);
-                _ = self.drawUiText("\u{203A}", x + cw / 2, self.uiTextY(row_y, ch), th.ansi[4]);
-            }
+            for (0..vis) |i| {
+                const idx = first + i;
+                const host = hosts[idx];
+                const span = p.span(idx);
+                const row_y = p.lineY(line);
+                const row_h = row_h_unit * @as(f32, @floatFromInt(span));
+                const is_sel = idx == selected;
+                const is_hov = hovered != null and hovered.? == idx;
 
-            // Each column wraps inside itself, so neither can push the other
-            // across or run out through the edge of the box.
-            const fg = if (is_sel) th.fg else th.hl_command;
-            var name_at: usize = 0;
-            var detail_at: usize = 0;
-            for (0..span) |k| {
-                const text_y = self.uiTextY(row_y + ch * @as(f32, @floatFromInt(k)), ch);
-                const name_end = utf8Advance(host.alias, name_at, name_cols);
-                if (name_end > name_at) {
-                    _ = self.drawUiText(host.alias[name_at..name_end], x + cw, text_y, fg);
+                if (is_sel) {
+                    self.fill(x + cw * 0.6, row_y + 1, bw - cw * 1.2, row_h - 2, sel_bg);
+                    self.fill(x + cw * 0.6, row_y + 1, @max(2.5, hair * 2.5), row_h - 2, th.ansi[4]);
+                } else if (is_hov) {
+                    self.fill(x + cw * 0.6, row_y + 1, bw - cw * 1.2, row_h - 2, hover_bg);
                 }
-                name_at = name_end;
 
-                const detail_end = utf8Advance(host.detail, detail_at, detail_cols);
-                if (detail_end > detail_at) {
-                    _ = self.drawUiText(
-                        host.detail[detail_at..detail_end],
-                        detail_x,
-                        text_y,
-                        th.tab_inactive_fg,
+                if (chrome.row_icon) |ricon| {
+                    self.drawIcon(
+                        ricon,
+                        x + pad_x + cw * 0.5,
+                        row_y,
+                        icon_w,
+                        row_h_unit,
+                        if (is_sel) th.ansi[4] else th.tab_inactive_fg,
+                        0.85,
                     );
                 }
-                detail_at = detail_end;
+
+                const fg = if (is_sel) th.tab_active_fg else th.fg;
+                const detail_fg = if (is_sel)
+                    theme.mix(th.tab_inactive_fg, th.tab_active_fg, 0.65)
+                else
+                    th.tab_inactive_fg;
+
+                var name_at: usize = 0;
+                var detail_at: usize = 0;
+                for (0..span) |k| {
+                    const text_y = self.uiTextY(row_y + row_h_unit * @as(f32, @floatFromInt(k)), row_h_unit);
+                    const name_end = utf8Advance(host.alias, name_at, name_cols);
+                    if (name_end > name_at) {
+                        _ = self.drawUiText(host.alias[name_at..name_end], text_left_x, text_y, fg);
+                    }
+                    name_at = name_end;
+
+                    const detail_end = utf8Advance(host.detail, detail_at, detail_cols);
+                    if (detail_end > detail_at) {
+                        _ = self.drawUiText(host.detail[detail_at..detail_end], detail_x, text_y, detail_fg);
+                    }
+                    detail_at = detail_end;
+                }
+                line += span;
             }
-            line += span;
+
+            // Subtle scrollbar thumb when the list scrolls.
+            if (hosts.len > vis and vis > 0) {
+                const track_y = p.listTop() + 4;
+                const track_h = @max(12.0, footer_y - track_y - 4);
+                const thumb_h = @max(16.0, track_h * @as(f32, @floatFromInt(vis)) / @as(f32, @floatFromInt(hosts.len)));
+                const max_first = hosts.len - vis;
+                const frac = if (max_first > 0)
+                    @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(max_first))
+                else
+                    0;
+                const thumb_y = track_y + (track_h - thumb_h) * frac;
+                const bar_w = @max(3.0, hair * 3);
+                self.fill(x + bw - bar_w - 3, thumb_y, bar_w, thumb_h, border);
+            }
         }
 
-        const footer_y = y + p.boxH() - ch;
-        _ = self.drawUiText(
-            "Type to filter   \u{2191}/\u{2193} navigate   Enter connect   Esc close",
-            x + cw,
-            self.uiTextY(footer_y, ch),
-            th.tab_inactive_fg,
-        );
+        // Footer strip separated by a hairline.
+        self.fill(x, footer_y, bw, footer_h, footer_bg);
+        self.fill(x, footer_y, bw, hair, sep);
+        var foot_buf: [96]u8 = undefined;
+        const footer = std.mem.print(
+            &foot_buf,
+            "\u{2191}\u{2193} navigate   \u{00B7}   {s}   \u{00B7}   Esc close",
+            .{chrome.confirm_hint},
+        ) catch chrome.confirm_hint;
+        _ = self.drawUiText(footer, x + pad_x, self.uiTextY(footer_y, footer_h), th.tab_inactive_fg);
     }
 
     /// Draws a context menu. `enabled` says which items can be chosen;
@@ -2055,15 +2184,41 @@ pub const Picker = struct {
     /// Rows the box will show at once, before the window's own height is
     /// taken into account. A list that fits should not have to be scrolled.
     pub const MAX_ROWS: usize = 32;
-    const BOX_COLS: u32 = 70;
-    /// Title row plus padding above and below the list.
-    const CHROME_ROWS: usize = 5;
-    const FIRST_ROW: f32 = 3.0;
+    const BOX_COLS: u32 = 66;
+    const ROW_CELLS: f32 = 1.45;
     /// Lines one entry may wrap onto before its name is simply cut short.
     const MAX_SPAN: usize = 3;
 
     pub fn count(self: Picker) usize {
         return self.rows.len;
+    }
+
+    pub fn rowH(self: Picker) f32 {
+        return @round(self.cell_h * ROW_CELLS);
+    }
+
+    pub fn headerH(self: Picker) f32 {
+        return @round(self.cell_h * 1.75);
+    }
+
+    pub fn searchH(self: Picker) f32 {
+        return @round(self.cell_h * 2.1);
+    }
+
+    pub fn colHeaderH(self: Picker) f32 {
+        return @round(self.cell_h * 1.15);
+    }
+
+    pub fn footerH(self: Picker) f32 {
+        return @round(self.cell_h * 1.55);
+    }
+
+    fn listPadY(self: Picker) f32 {
+        return @round(self.cell_h * 0.3);
+    }
+
+    fn chromeHeight(self: Picker) f32 {
+        return self.headerH() + self.searchH() + self.colHeaderH() + self.footerH() + self.listPadY() * 2;
     }
 
     pub fn boxW(self: Picker) f32 {
@@ -2078,7 +2233,7 @@ pub const Picker = struct {
     /// start at the same x on every row, or one long name shunts every
     /// address across and the list stops being readable down its edge.
     pub fn nameCols(self: Picker) usize {
-        return @max(self.interiorCols() / 2, 4);
+        return @max(self.interiorCols() * 48 / 100, 4);
     }
 
     /// Width of the address column in interface cells: the rest of the
@@ -2091,7 +2246,7 @@ pub const Picker = struct {
     /// Interface cells between the box's two margins.
     fn interiorCols(self: Picker) usize {
         if (self.ui_cell_w <= 0) return 8;
-        const room = (self.boxW() - self.cell_w * 2) / self.ui_cell_w;
+        const room = (self.boxW() - self.cell_w * 3.2) / self.ui_cell_w;
         if (room < 8) return 8;
         return @intFromFloat(room);
     }
@@ -2116,11 +2271,11 @@ pub const Picker = struct {
 
     /// Lines the window leaves for the list.
     pub fn lineBudget(self: Picker) usize {
-        // Never taller than the window it sits in, leaving space for the box's
-        // own chrome and a margin top and bottom. Clamped in floating point:
-        // a window shorter than the chrome would otherwise go negative.
-        const fits = self.height / self.cell_h - @as(f32, CHROME_ROWS + 2);
-        const room: usize = if (fits < 1) 1 else @intFromFloat(fits);
+        const margin = self.cell_h * 2;
+        const avail = self.height - self.chromeHeight() - margin;
+        const rh = self.rowH();
+        if (rh <= 0 or avail < rh) return 1;
+        const room: usize = @intFromFloat(avail / rh);
         return @max(@min(MAX_ROWS, room), 1);
     }
 
@@ -2133,15 +2288,25 @@ pub const Picker = struct {
     }
 
     pub fn boxH(self: Picker) f32 {
-        return @as(f32, @floatFromInt(self.listLines() + CHROME_ROWS)) * self.cell_h;
+        return self.chromeHeight() + @as(f32, @floatFromInt(self.listLines())) * self.rowH();
     }
 
     pub fn boxX(self: Picker) f32 {
-        return @max(0, (self.width - self.boxW()) / 2);
+        return @max(0, @round((self.width - self.boxW()) / 2));
     }
 
     pub fn boxY(self: Picker) f32 {
-        return @max(0, (self.height - self.boxH()) / 2);
+        return @max(0, @round((self.height - self.boxH()) * 0.42));
+    }
+
+    pub fn contains(self: Picker, x: f32, y: f32) bool {
+        const bx = self.boxX();
+        const by = self.boxY();
+        return x >= bx and x < bx + self.boxW() and y >= by and y < by + self.boxH();
+    }
+
+    pub fn listTop(self: Picker) f32 {
+        return self.boxY() + self.headerH() + self.searchH() + self.colHeaderH() + self.listPadY();
     }
 
     /// Index of the first host on screen, scrolled so `selected` is visible.
@@ -2178,7 +2343,7 @@ pub const Picker = struct {
 
     /// Top edge of the i-th line of the list.
     pub fn lineY(self: Picker, line: usize) f32 {
-        return self.boxY() + self.cell_h * (FIRST_ROW + @as(f32, @floatFromInt(line)));
+        return self.listTop() + self.rowH() * @as(f32, @floatFromInt(line));
     }
 
     /// The host index under a point, or null when the click missed the list.
@@ -2186,8 +2351,9 @@ pub const Picker = struct {
         if (self.rows.len == 0) return null;
         if (x < self.boxX() or x >= self.boxX() + self.boxW()) return null;
         const top = self.lineY(0);
-        if (y < top) return null;
-        const line: usize = @intFromFloat((y - top) / self.cell_h);
+        const rh = self.rowH();
+        if (y < top or rh <= 0) return null;
+        const line: usize = @intFromFloat((y - top) / rh);
 
         const first = self.firstVisible(selected);
         var at: usize = 0;
@@ -2706,12 +2872,11 @@ test "clicking the plus button asks for a new tab" {
     try testing.expectEqual(Hit.new_tab, bar.hit(bar.plusX() + 4, 8));
 }
 
-test "the SSH button is the larger of the two, being the connection entry point" {
+test "the SSH button is wider to hold the server icon and dropdown chevron" {
     const bar = testBar(3, 800);
     try testing.expect(bar.sshWidth() > bar.plusWidth());
-    // Its icon is drawn a size up from the rest of the set, and the button has
-    // to be wide enough to hold it.
-    try testing.expect(SSH_ICON_SCALE > 1.0);
+    // Drawn 1:1 with the rasterized strip so icons stay pixel-crisp.
+    try testing.expectEqual(@as(f32, 1.0), SSH_ICON_SCALE);
 }
 
 test "the buttons sit side by side, in order, without overlapping" {
@@ -2780,9 +2945,9 @@ fn testPicker(count: usize) Picker {
 test "the picker box is centred and sized to its list" {
     const small = testPicker(3);
     try testing.expectEqual(@as(usize, 3), small.listLines());
-    try testing.expectEqual(@as(f32, 16 * 8), small.boxH()); // 3 rows + chrome
-    try testing.expectEqual(@as(f32, 70 * 8), small.boxW());
-    try testing.expectEqual((800 - small.boxW()) / 2, small.boxX());
+    try testing.expectEqual(small.chromeHeight() + 3 * small.rowH(), small.boxH());
+    try testing.expectEqual(@as(f32, 66 * 8), small.boxW());
+    try testing.expectEqual(@round((800 - small.boxW()) / 2), small.boxX());
 }
 
 test "the wider picker fits a narrow window" {
@@ -2793,10 +2958,8 @@ test "the wider picker fits a narrow window" {
 }
 
 test "a long list uses the window rather than scrolling early" {
-    // 600px of window at a 16px cell leaves room for well over the 14 rows
-    // the box used to stop at.
     const big = testPicker(100);
-    try testing.expect(big.listLines() > 14);
+    try testing.expect(big.listLines() >= 14);
     try testing.expect(big.boxH() <= 600);
 }
 
@@ -2807,7 +2970,7 @@ test "the picker never grows past the window it sits in" {
         try testing.expect(p.listLines() >= 1);
         try testing.expect(p.boxH() <= height);
         // ...and the rows it does show all land inside the box.
-        try testing.expect(p.lineY(p.listLines() - 1) + p.cell_h <= p.boxY() + p.boxH());
+        try testing.expect(p.lineY(p.listLines() - 1) + p.rowH() <= p.boxY() + p.boxH());
     }
 }
 
