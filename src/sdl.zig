@@ -23,13 +23,18 @@ pub const SystemCursor = enum(c_int) {
 
 pub const INIT_VIDEO: u32 = 0x20;
 
+pub const WINDOW_FULLSCREEN: u64 = 0x1;
 pub const WINDOW_RESIZABLE: u64 = 0x20;
+pub const WINDOW_MAXIMIZED: u64 = 0x80;
 pub const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000;
 
 pub const EVENT_QUIT: u32 = 0x100;
 pub const EVENT_WINDOW_EXPOSED: u32 = 0x204;
+pub const EVENT_WINDOW_MOVED: u32 = 0x205;
 pub const EVENT_WINDOW_RESIZED: u32 = 0x206;
 pub const EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;
+pub const EVENT_WINDOW_MAXIMIZED: u32 = 0x20A;
+pub const EVENT_WINDOW_RESTORED: u32 = 0x20B;
 pub const EVENT_KEY_DOWN: u32 = 0x300;
 pub const EVENT_KEY_UP: u32 = 0x301;
 pub const EVENT_TEXT_EDITING: u32 = 0x302;
@@ -282,6 +287,12 @@ extern "c" fn SDL_WaitEventTimeout(event: *Event, timeout_ms: c_int) bool;
 extern "c" fn SDL_StartTextInput(window: ?*Window) bool;
 extern "c" fn SDL_StopTextInput(window: ?*Window) bool;
 extern "c" fn SDL_GetWindowSize(window: ?*Window, w: *c_int, h: *c_int) bool;
+extern "c" fn SDL_GetWindowPosition(window: ?*Window, x: *c_int, y: *c_int) bool;
+extern "c" fn SDL_SetWindowPosition(window: ?*Window, x: c_int, y: c_int) bool;
+extern "c" fn SDL_GetWindowFlags(window: ?*Window) u64;
+extern "c" fn SDL_MaximizeWindow(window: ?*Window) bool;
+extern "c" fn SDL_GetDisplays(count: *c_int) ?[*]u32;
+extern "c" fn SDL_GetDisplayUsableBounds(display_id: u32, rect: *Rect) bool;
 extern "c" fn SDL_GetWindowPixelDensity(window: ?*Window) f32;
 extern "c" fn SDL_GetRenderOutputSize(renderer: ?*Renderer, w: *c_int, h: *c_int) bool;
 extern "c" fn SDL_SetWindowTitle(window: ?*Window, title: [*:0]const u8) bool;
@@ -511,6 +522,54 @@ pub fn getWindowSize(win: ?*Window, w: *i32, h: *i32) void {
     _ = SDL_GetWindowSize(win, &cw, &ch);
     w.* = @intCast(cw);
     h.* = @intCast(ch);
+}
+
+pub fn getWindowPosition(win: ?*Window, x: *i32, y: *i32) bool {
+    var cx: c_int = 0;
+    var cy: c_int = 0;
+    if (!SDL_GetWindowPosition(win, &cx, &cy)) return false;
+    x.* = @intCast(cx);
+    y.* = @intCast(cy);
+    return true;
+}
+
+pub fn setWindowPosition(win: ?*Window, x: i32, y: i32) void {
+    _ = SDL_SetWindowPosition(win, @intCast(x), @intCast(y));
+}
+
+pub fn getWindowFlags(win: ?*Window) u64 {
+    return SDL_GetWindowFlags(win);
+}
+
+pub fn isWindowMaximized(win: ?*Window) bool {
+    return (SDL_GetWindowFlags(win) & WINDOW_MAXIMIZED) != 0;
+}
+
+pub fn isWindowFullscreen(win: ?*Window) bool {
+    return (SDL_GetWindowFlags(win) & WINDOW_FULLSCREEN) != 0;
+}
+
+pub fn maximizeWindow(win: ?*Window) void {
+    _ = SDL_MaximizeWindow(win);
+}
+
+/// Fills `out` with the usable desktop bounds (excluding menu bar / Dock /
+/// taskbar) of every currently connected display. Allocation-free.
+pub fn displayUsableBounds(out: []Rect) []Rect {
+    var count: c_int = 0;
+    const ids = SDL_GetDisplays(&count) orelse return out[0..0];
+    defer SDL_free(@ptrCast(ids));
+    if (count <= 0) return out[0..0];
+    const limit: usize = @min(@as(usize, @intCast(count)), out.len);
+    var n: usize = 0;
+    for (0..limit) |i| {
+        var r: Rect = undefined;
+        if (SDL_GetDisplayUsableBounds(ids[i], &r)) {
+            out[n] = r;
+            n += 1;
+        }
+    }
+    return out[0..n];
 }
 
 /// Pixels the window gets per point: 2.0 on a Retina display, 1.0 on an

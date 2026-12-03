@@ -73,6 +73,10 @@ pub const App = struct {
     config_theme_kind: ?theme.Kind = null,
     highlight_enabled: bool = true,
     paste_guard_enabled: bool = true,
+    remember_window: bool = true,
+    window_state: config.WindowState = .{},
+    window_state_dirty: bool = false,
+    window_state_dirty_ms: u64 = 0,
     default_cursor_style: term.CursorStyle = .block,
     default_cursor_blink: bool = false,
     bindings: [config.MAX_BINDINGS]config.KeyBinding = undefined,
@@ -281,8 +285,17 @@ pub const App = struct {
         try sdl.init();
         errdefer sdl.quit();
 
-        const window = try sdl.createWindow("ztabb", 960, 600);
+        const loaded_cfg = config.load(io_backend.io());
+        const initial_window = resolveInitialWindowState(io_backend.io(), loaded_cfg);
+
+        const window = try sdl.createWindow("ztabb", initial_window.width, initial_window.height);
         errdefer sdl.destroyWindow(window);
+        if (initial_window.x != null and initial_window.y != null) {
+            sdl.setWindowPosition(window, initial_window.x.?, initial_window.y.?);
+        }
+        if (initial_window.maximized) {
+            sdl.maximizeWindow(window);
+        }
 
         const sdl_renderer = try sdl.createRenderer(window);
         errdefer sdl.destroyRenderer(sdl_renderer);
@@ -319,13 +332,14 @@ pub const App = struct {
             .theme_kind = theme.fromEnv(),
         };
         app.title_points = title_points;
+        app.window_state = initial_window;
         app.cursor_default = sdl.createSystemCursor(.default);
         app.cursor_text = sdl.createSystemCursor(.text);
         app.cursor_ew = sdl.createSystemCursor(.ew_resize);
         app.cursor_ns = sdl.createSystemCursor(.ns_resize);
         app.cursor_pointer = sdl.createSystemCursor(.pointer);
         app.rebuildTheme();
-        if (config.load(io_backend.io())) |cfg| {
+        if (loaded_cfg) |cfg| {
             app.applyConfig(cfg, false);
         }
         app.measure();
@@ -345,6 +359,10 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.remember_window) {
+            self.recordWindowGeometry();
+            config.saveWindowState(self.io_backend.io(), self.window_state);
+        }
         self.tabs.deinit();
         self.hosts.deinit();
         if (self.cursor_pointer) |c| sdl.destroyCursor(c);
@@ -581,9 +599,13 @@ pub const App = struct {
         switch (event.type_) {
             sdl.EVENT_QUIT => self.running = false,
             sdl.EVENT_WINDOW_EXPOSED => self.ui_dirty = true,
+            sdl.EVENT_WINDOW_MOVED, sdl.EVENT_WINDOW_MAXIMIZED, sdl.EVENT_WINDOW_RESTORED => {
+                self.recordWindowGeometry();
+            },
             sdl.EVENT_WINDOW_RESIZED, sdl.EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
                 self.ui_dirty = true;
                 self.applyGeometry();
+                self.recordWindowGeometry();
             },
             sdl.EVENT_KEY_DOWN => {
                 self.ui_dirty = true;
@@ -1997,6 +2019,7 @@ pub const App = struct {
         self.rebuildTheme();
         if (cfg.highlight) |hl| self.highlight_enabled = hl;
         self.paste_guard_enabled = cfg.paste_guard;
+        self.remember_window = cfg.remember_window;
         if (cfg.cursor_style) |cs| self.default_cursor_style = cs;
         if (cfg.cursor_blink) |cb| self.default_cursor_blink = cb;
         self.binding_count = cfg.binding_count;
@@ -2012,7 +2035,65 @@ pub const App = struct {
         if (notify) self.showToast("config reloaded", .{});
     }
 
+    fn resolveInitialWindowState(io: std.Io, cfg: ?config.Config) config.WindowState {
+        var state = config.WindowState{};
+        const remember = if (cfg) |c| c.remember_window else true;
+        if (cfg) |c| {
+            if (c.window_width) |w| state.width = w;
+            if (c.window_height) |h| state.height = h;
+        }
+        if (remember) {
+            if (config.loadWindowState(io)) |saved| {
+                state = saved;
+            }
+        }
+        var raw_bounds: [16]sdl.Rect = undefined;
+        const rects = sdl.displayUsableBounds(&raw_bounds);
+        var bounds: [16]config.DisplayBounds = undefined;
+        for (rects, 0..) |r, i| {
+            bounds[i] = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+        }
+        return config.fitWindowToDisplays(state, bounds[0..rects.len]);
+    }
+
+    fn recordWindowGeometry(self: *App) void {
+        if (!self.remember_window) return;
+        const maximized = sdl.isWindowMaximized(self.window);
+        const fullscreen = sdl.isWindowFullscreen(self.window);
+        var next = self.window_state;
+        next.maximized = maximized;
+        if (!maximized and !fullscreen) {
+            var w: i32 = 0;
+            var h: i32 = 0;
+            sdl.getWindowSize(self.window, &w, &h);
+            if (w >= config.MIN_WINDOW_W and h >= config.MIN_WINDOW_H) {
+                next.width = std.math.clamp(w, config.MIN_WINDOW_W, config.MAX_WINDOW_W);
+                next.height = std.math.clamp(h, config.MIN_WINDOW_H, config.MAX_WINDOW_H);
+            }
+            var x: i32 = 0;
+            var y: i32 = 0;
+            if (sdl.getWindowPosition(self.window, &x, &y)) {
+                next.x = x;
+                next.y = y;
+            }
+        }
+        if (next.width != self.window_state.width or
+            next.height != self.window_state.height or
+            next.x != self.window_state.x or
+            next.y != self.window_state.y or
+            next.maximized != self.window_state.maximized)
+        {
+            self.window_state = next;
+            self.window_state_dirty = true;
+            self.window_state_dirty_ms = sdl.ticks();
+        }
+    }
+
     fn pollConfigReload(self: *App, now: u64) void {
+        if (self.remember_window and self.window_state_dirty and now -| self.window_state_dirty_ms >= 800) {
+            self.window_state_dirty = false;
+            config.saveWindowState(self.io_backend.io(), self.window_state);
+        }
         if (now -| self.config_checked_ms < CONFIG_POLL_MS) return;
         self.config_checked_ms = now;
         const cfg = config.load(self.io_backend.io()) orelse return;

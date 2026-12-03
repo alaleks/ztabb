@@ -160,6 +160,9 @@ highlight = true      # live command-line syntax highlighting
 cursor_style = block  # block | underline | bar
 cursor_blink = false  # true | false
 paste_guard = true    # confirm multiline paste outside bracketed paste
+remember_window = true # restore last window size, position and maximized state
+window_width = 1200   # initial width in points (used when no saved state)
+window_height = 720   # initial height in points (used when no saved state)
 
 # Optional custom theme colours (hex #RRGGBB; tab chrome auto-derives from bg/fg)
 bg = #1e1e2e

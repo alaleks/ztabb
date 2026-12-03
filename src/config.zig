@@ -25,6 +25,15 @@ const font = @import("font");
 pub const MAX_CONFIG_BYTES = 16384;
 pub const MAX_BINDINGS = 32;
 
+/// Default window size in points on first launch, matching Tabby's roomy
+/// default so side-by-side splits fit comfortably from the start.
+pub const DEFAULT_WINDOW_W: i32 = 1200;
+pub const DEFAULT_WINDOW_H: i32 = 720;
+pub const MIN_WINDOW_W: i32 = 320;
+pub const MIN_WINDOW_H: i32 = 240;
+pub const MAX_WINDOW_W: i32 = 8192;
+pub const MAX_WINDOW_H: i32 = 8192;
+
 pub const BindAction = enum(u8) {
     new_tab,
     close_pane,
@@ -150,6 +159,9 @@ pub const Config = struct {
     cursor_style: ?term.CursorStyle = null,
     cursor_blink: ?bool = null,
     paste_guard: bool = true,
+    window_width: ?i32 = null,
+    window_height: ?i32 = null,
+    remember_window: bool = true,
     bindings: [MAX_BINDINGS]KeyBinding = undefined,
     binding_count: usize = 0,
     /// Content hash so live reload only applies when the file actually changed.
@@ -173,19 +185,163 @@ pub const Config = struct {
     }
 };
 
-/// Resolves `$XDG_CONFIG_HOME/ztabb/config` or `~/.config/ztabb/config` into `buf`.
-pub fn defaultPath(buf: *[512]u8) ?[]const u8 {
+/// Persisted window geometry restored across launches.
+pub const WindowState = struct {
+    width: i32 = DEFAULT_WINDOW_W,
+    height: i32 = DEFAULT_WINDOW_H,
+    x: ?i32 = null,
+    y: ?i32 = null,
+    maximized: bool = false,
+};
+
+pub const DisplayBounds = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+};
+
+/// Resolves the directory `$XDG_CONFIG_HOME/ztabb` or `~/.config/ztabb`.
+pub fn configDirPath(buf: *[512]u8) ?[]const u8 {
     if (std.c.getenv("XDG_CONFIG_HOME")) |xdg| {
         const s = std.mem.span(xdg);
         if (s.len > 0) {
-            return std.mem.print(buf, "{s}/ztabb/config", .{s}) catch null;
+            return std.mem.print(buf, "{s}/ztabb", .{s}) catch null;
         }
     }
     const home_var: [*:0]const u8 = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
     const home = std.c.getenv(home_var) orelse return null;
     const s = std.mem.span(home);
     if (s.len == 0) return null;
-    return std.mem.print(buf, "{s}/.config/ztabb/config", .{s}) catch null;
+    return std.mem.print(buf, "{s}/.config/ztabb", .{s}) catch null;
+}
+
+/// Resolves `$XDG_CONFIG_HOME/ztabb/config` or `~/.config/ztabb/config` into `buf`.
+pub fn defaultPath(buf: *[512]u8) ?[]const u8 {
+    var dir_buf: [512]u8 = undefined;
+    const dir = configDirPath(&dir_buf) orelse return null;
+    return std.mem.print(buf, "{s}/config", .{dir}) catch null;
+}
+
+/// Resolves `$XDG_CONFIG_HOME/ztabb/window` or `~/.config/ztabb/window` into `buf`.
+pub fn windowStatePath(buf: *[512]u8) ?[]const u8 {
+    var dir_buf: [512]u8 = undefined;
+    const dir = configDirPath(&dir_buf) orelse return null;
+    return std.mem.print(buf, "{s}/window", .{dir}) catch null;
+}
+
+/// Loads saved window geometry, returning null if absent or unreadable.
+pub fn loadWindowState(io: std.Io) ?WindowState {
+    var path_buf: [512]u8 = undefined;
+    const path = windowStatePath(&path_buf) orelse return null;
+    var text_buf: [512]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(io, path, &text_buf) catch return null;
+    return parseWindowState(text);
+}
+
+/// Persists window geometry to `$XDG_CONFIG_HOME/ztabb/window` (best-effort).
+pub fn saveWindowState(io: std.Io, state: WindowState) void {
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = configDirPath(&dir_buf) orelse return;
+    var dir = std.Io.Dir.cwd().createDirPathOpen(io, dir_path, .{}) catch return;
+    defer dir.close(io);
+
+    var out_buf: [256]u8 = undefined;
+    const content = formatWindowState(state, &out_buf);
+    dir.writeFile(io, .{ .sub_path = "window", .data = content }) catch {};
+}
+
+pub fn parseWindowState(text: []const u8) ?WindowState {
+    var state = WindowState{};
+    var got_size = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const leading = std.mem.trimStart(u8, raw, " \t\r");
+        if (leading.len == 0 or leading[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, leading, '=') orelse continue;
+        const key = std.mem.trim(u8, leading[0..eq], " \t");
+        const val = stripValueComment(leading[eq + 1 ..]);
+        if (key.len == 0 or val.len == 0) continue;
+
+        if (std.ascii.eqlIgnoreCase(key, "width")) {
+            if (std.fmt.parseInt(i32, val, 10)) |v| {
+                state.width = std.math.clamp(v, MIN_WINDOW_W, MAX_WINDOW_W);
+                got_size = true;
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "height")) {
+            if (std.fmt.parseInt(i32, val, 10)) |v| {
+                state.height = std.math.clamp(v, MIN_WINDOW_H, MAX_WINDOW_H);
+                got_size = true;
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "x")) {
+            if (std.fmt.parseInt(i32, val, 10)) |v| state.x = v else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "y")) {
+            if (std.fmt.parseInt(i32, val, 10)) |v| state.y = v else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "maximized")) {
+            if (parseBool(val)) |b| state.maximized = b;
+        }
+    }
+    return if (got_size) state else null;
+}
+
+pub fn formatWindowState(state: WindowState, buf: *[256]u8) []const u8 {
+    const w = std.math.clamp(state.width, MIN_WINDOW_W, MAX_WINDOW_W);
+    const h = std.math.clamp(state.height, MIN_WINDOW_H, MAX_WINDOW_H);
+    const max_str: []const u8 = if (state.maximized) "true" else "false";
+    if (state.x != null and state.y != null) {
+        return std.mem.print(
+            buf,
+            "width = {d}\nheight = {d}\nx = {d}\ny = {d}\nmaximized = {s}\n",
+            .{ w, h, state.x.?, state.y.?, max_str },
+        ) catch "";
+    }
+    return std.mem.print(
+        buf,
+        "width = {d}\nheight = {d}\nmaximized = {s}\n",
+        .{ w, h, max_str },
+    ) catch "";
+}
+
+/// Ensures a restored window stays visible and sized within a currently
+/// connected display (e.g. after unplugging an external monitor).
+pub fn fitWindowToDisplays(state: WindowState, displays: []const DisplayBounds) WindowState {
+    var out = state;
+    out.width = std.math.clamp(out.width, MIN_WINDOW_W, MAX_WINDOW_W);
+    out.height = std.math.clamp(out.height, MIN_WINDOW_H, MAX_WINDOW_H);
+    if (displays.len == 0) return out;
+
+    var target: ?DisplayBounds = null;
+    if (out.x != null and out.y != null) {
+        const wx = out.x.?;
+        const wy = out.y.?;
+        // A saved position is valid when its title-bar centre lands on a display.
+        const probe_x = wx + @divTrunc(out.width, 2);
+        const probe_y = wy + 16;
+        for (displays) |d| {
+            if (probe_x >= d.x and probe_x < d.x + d.w and
+                probe_y >= d.y and probe_y < d.y + d.h)
+            {
+                target = d;
+                break;
+            }
+        }
+        if (target == null) {
+            // Monitor was disconnected: let the OS centre on the primary display.
+            out.x = null;
+            out.y = null;
+        }
+    }
+
+    const d = target orelse displays[0];
+    if (d.w > 0) out.width = @min(out.width, @max(MIN_WINDOW_W, d.w));
+    if (d.h > 0) out.height = @min(out.height, @max(MIN_WINDOW_H, d.h));
+    if (out.x != null and out.y != null) {
+        const max_x = d.x + @max(0, d.w - out.width);
+        const max_y = d.y + @max(0, d.h - out.height);
+        out.x = std.math.clamp(out.x.?, d.x, max_x);
+        out.y = std.math.clamp(out.y.?, d.y, max_y);
+    }
+    return out;
 }
 
 /// Loads and parses the user config file with zero heap allocations.
@@ -250,6 +406,16 @@ pub fn parse(text: []const u8) Config {
             if (parseBool(val)) |b| cfg.cursor_blink = b;
         } else if (std.ascii.eqlIgnoreCase(key, "paste_guard") or std.ascii.eqlIgnoreCase(key, "paste-guard")) {
             if (parseBool(val)) |b| cfg.paste_guard = b;
+        } else if (std.ascii.eqlIgnoreCase(key, "window_width") or std.ascii.eqlIgnoreCase(key, "window-width")) {
+            if (std.fmt.parseInt(i32, val, 10)) |w| {
+                cfg.window_width = std.math.clamp(w, MIN_WINDOW_W, MAX_WINDOW_W);
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "window_height") or std.ascii.eqlIgnoreCase(key, "window-height")) {
+            if (std.fmt.parseInt(i32, val, 10)) |h| {
+                cfg.window_height = std.math.clamp(h, MIN_WINDOW_H, MAX_WINDOW_H);
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "remember_window") or std.ascii.eqlIgnoreCase(key, "remember-window")) {
+            if (parseBool(val)) |b| cfg.remember_window = b;
         } else if (parseColorKey(&cfg.colors, key, val)) {
             continue;
         } else if (startsWithIgnoreCase(key, "bind.") or startsWithIgnoreCase(key, "bind_")) {
@@ -500,4 +666,46 @@ test "parse rejects garbage values without failing" {
     try testing.expect(cfg.cursor_style == null);
     try testing.expectEqual(@as(usize, 0), cfg.binding_count);
     try testing.expect(cfg.paste_guard);
+    try testing.expect(cfg.remember_window);
+}
+
+test "window state round-trips and clamps against connected displays" {
+    const original = WindowState{
+        .width = 1320,
+        .height = 840,
+        .x = 120,
+        .y = 60,
+        .maximized = true,
+    };
+    var buf: [256]u8 = undefined;
+    const text = formatWindowState(original, &buf);
+    const parsed = parseWindowState(text).?;
+    try testing.expectEqual(original.width, parsed.width);
+    try testing.expectEqual(original.height, parsed.height);
+    try testing.expectEqual(original.x, parsed.x);
+    try testing.expectEqual(original.y, parsed.y);
+    try testing.expectEqual(original.maximized, parsed.maximized);
+
+    const displays = [_]DisplayBounds{
+        .{ .x = 0, .y = 25, .w = 1512, .h = 910 },
+    };
+    const fitted = fitWindowToDisplays(parsed, &displays);
+    try testing.expectEqual(@as(i32, 1320), fitted.width);
+    try testing.expectEqual(@as(i32, 840), fitted.height);
+    try testing.expectEqual(@as(?i32, 120), fitted.x);
+    try testing.expectEqual(@as(?i32, 60), fitted.y);
+
+    // A position from a disconnected external monitor clears x/y and clamps size.
+    const offscreen = WindowState{ .width = 2400, .height = 1400, .x = 3200, .y = 100 };
+    const rescued = fitWindowToDisplays(offscreen, &displays);
+    try testing.expect(rescued.x == null and rescued.y == null);
+    try testing.expectEqual(@as(i32, 1512), rescued.width);
+    try testing.expectEqual(@as(i32, 910), rescued.height);
+}
+
+test "parse reads window_width, window_height, and remember_window" {
+    const cfg = parse("window_width = 1400\nwindow_height = 850\nremember_window = false\n");
+    try testing.expectEqual(@as(i32, 1400), cfg.window_width.?);
+    try testing.expectEqual(@as(i32, 850), cfg.window_height.?);
+    try testing.expectEqual(false, cfg.remember_window);
 }
