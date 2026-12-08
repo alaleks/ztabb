@@ -1300,9 +1300,24 @@ pub const Terminal = struct {
     }
 
     fn tab(self: *Terminal) void {
+        self.forwardTab(1);
+    }
+
+    fn forwardTab(self: *Terminal, n: u32) void {
         self.wrap_pending = false;
-        const next = ((self.cursor_col / 8) + 1) * 8;
-        self.cursor_col = @min(next, self.cols - 1);
+        var rem = n;
+        while (rem > 0 and self.cursor_col + 1 < self.cols) : (rem -= 1) {
+            const next = ((self.cursor_col / 8) + 1) * 8;
+            self.cursor_col = @min(next, self.cols - 1);
+        }
+    }
+
+    fn backTab(self: *Terminal, n: u32) void {
+        self.wrap_pending = false;
+        var rem = n;
+        while (rem > 0 and self.cursor_col > 0) : (rem -= 1) {
+            self.cursor_col = ((self.cursor_col - 1) / 8) * 8;
+        }
     }
 
     pub fn eraseInDisplay(self: *Terminal, mode: u32) void {
@@ -2027,6 +2042,7 @@ pub const Terminal = struct {
             },
             'M' => {
                 // Reverse index: scroll down when already at the top margin.
+                self.wrap_pending = false;
                 if (self.cursor_row == self.scroll_top) {
                     self.scrollDown();
                 } else if (self.cursor_row > 0) {
@@ -2121,6 +2137,9 @@ pub const Terminal = struct {
                     else => return,
                 }
                 self.dirty = true;
+            } else if (self.csi_intermediate == '$' and self.csi_private == '?' and final == 'p') {
+                // DECRQM (`CSI ? Ps $ p`): report DEC private mode status.
+                self.replyPrivateMode(self.paramRaw(0, 0));
             }
             return;
         }
@@ -2152,10 +2171,10 @@ pub const Terminal = struct {
         }
 
         switch (final) {
-            'A' => self.cursor_row -|= self.param(0, 1),
-            'B' => self.cursor_row = @min(self.rows - 1, self.cursor_row +| self.param(0, 1)),
-            'C' => self.cursor_col = @min(self.cols - 1, self.cursor_col +| self.param(0, 1)),
-            'D' => self.cursor_col -|= self.param(0, 1),
+            'A', 'k' => self.cursor_row -|= self.param(0, 1),
+            'B', 'e' => self.cursor_row = @min(self.rows - 1, self.cursor_row +| self.param(0, 1)),
+            'C', 'a' => self.cursor_col = @min(self.cols - 1, self.cursor_col +| self.param(0, 1)),
+            'D', 'j' => self.cursor_col -|= self.param(0, 1),
             'E' => { // CNL
                 self.cursor_col = 0;
                 self.cursor_row = @min(self.rows - 1, self.cursor_row +| self.param(0, 1));
@@ -2165,6 +2184,8 @@ pub const Terminal = struct {
                 self.cursor_row -|= self.param(0, 1);
             },
             'G', '`' => self.cursor_col = @min(self.cols - 1, self.param(0, 1) - 1),
+            'I' => self.forwardTab(self.param(0, 1)),
+            'Z' => self.backTab(self.param(0, 1)),
             'd' => self.cursor_row = @min(self.rows - 1, self.param(0, 1) - 1),
             'H', 'f' => {
                 self.cursor_row = @min(self.rows - 1, self.param(0, 1) - 1);
@@ -2256,6 +2277,27 @@ pub const Terminal = struct {
             }
         }
         self.dirty = true;
+    }
+
+    /// Replies to DECRQM (`CSI ? Ps $ p`) with `CSI ? Ps ; Pm $ y`:
+    /// 0 = not recognized, 1 = set, 2 = reset.
+    fn replyPrivateMode(self: *Terminal, mode: u32) void {
+        const state: ?bool = switch (mode) {
+            7 => self.auto_wrap,
+            25 => self.cursor_visible,
+            1000 => self.mouse.buttons,
+            1002 => self.mouse.drag,
+            1003 => self.mouse.any_motion,
+            1006 => self.mouse.sgr,
+            1047, 1049, 47 => self.alt != null,
+            2004 => self.bracketed_paste,
+            2026 => self.sync_output,
+            else => null,
+        };
+        const code: u8 = if (state) |on| (if (on) 1 else 2) else 0;
+        var tmp: [32]u8 = undefined;
+        const s = std.mem.print(&tmp, "\x1b[?{d};{d}$y", .{ mode, code }) catch return;
+        self.queueReply(s);
     }
 
     fn saveCursor(self: *Terminal) void {
@@ -4982,4 +5024,54 @@ test "hot path write, search and selection perform zero heap allocations" {
 
     try testing.expectEqual(@as(usize, 0), fail.allocated_bytes);
     try testing.expectEqual(@as(usize, 0), fail.allocations);
+}
+
+test "CSI Z (CBT) and CSI I (CHT) move cursor across 8-column tab stops" {
+    var t = try testTerm(80, 6);
+    defer t.deinit();
+    var buf: [256]u8 = undefined;
+
+    // Exact pattern from agy's diff renderer: status text ends at col 30,
+    // LF LF drops two rows keeping col 30, then CSI 4 Z returns to col 0
+    // before writing typed input.
+    t.write("012345678901234567890123456789");
+    try testing.expectEqual(@as(u32, 30), t.cursor_col);
+    t.write("\n\n\x1b[4Zt");
+    try testing.expectEqual(@as(u32, 2), t.cursor_row);
+    try testing.expectEqual(@as(u32, 1), t.cursor_col);
+    try testing.expectEqualStrings("t", rowText(&t, 2, &buf));
+
+    // Single CBT from col 10 lands on stop 8; from stop 8 lands on stop 0.
+    t.write("\x1b[1;11H\x1b[Z");
+    try testing.expectEqual(@as(u32, 8), t.cursor_col);
+    t.write("\x1b[Z");
+    try testing.expectEqual(@as(u32, 0), t.cursor_col);
+    t.write("\x1b[Z");
+    try testing.expectEqual(@as(u32, 0), t.cursor_col);
+
+    // CHT advances by 8-column tab stops and clamps at the right margin.
+    t.write("\x1b[3I");
+    try testing.expectEqual(@as(u32, 24), t.cursor_col);
+    t.write("\x1b[99I");
+    try testing.expectEqual(@as(u32, 79), t.cursor_col);
+
+    // CBT + CUF diff patch (from agy streaming redraw) lands on exact column.
+    t.write("\x1b[4;69H\x1b[9Z\x1b[10CX");
+    try testing.expectEqual(@as(u32, 11), t.cursor_col);
+    try testing.expectEqual(@as(u21, 'X'), t.cellAt(3, 10).ch);
+}
+
+test "DECRQM reports DEC private mode state including synchronized output" {
+    var t = try testTerm(20, 4);
+    defer t.deinit();
+    var reply: [64]u8 = undefined;
+
+    t.write("\x1b[?2026$p");
+    try testing.expectEqualStrings("\x1b[?2026;2$y", t.takeReply(&reply));
+
+    t.write("\x1b[?2026h\x1b[?2026$p");
+    try testing.expectEqualStrings("\x1b[?2026;1$y", t.takeReply(&reply));
+
+    t.write("\x1b[?9999$p");
+    try testing.expectEqualStrings("\x1b[?9999;0$y", t.takeReply(&reply));
 }
