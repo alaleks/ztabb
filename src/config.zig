@@ -312,14 +312,18 @@ pub fn fitWindowToDisplays(state: WindowState, displays: []const DisplayBounds) 
 
     var target: ?DisplayBounds = null;
     if (out.x != null and out.y != null) {
-        const wx = out.x.?;
-        const wy = out.y.?;
+        const wx: i64 = out.x.?;
+        const wy: i64 = out.y.?;
         // A saved position is valid when its title-bar centre lands on a display.
-        const probe_x = wx + @divTrunc(out.width, 2);
+        const probe_x = wx + @divTrunc(@as(i64, out.width), 2);
         const probe_y = wy + 16;
         for (displays) |d| {
-            if (probe_x >= d.x and probe_x < d.x + d.w and
-                probe_y >= d.y and probe_y < d.y + d.h)
+            const dx: i64 = d.x;
+            const dy: i64 = d.y;
+            const dw: i64 = d.w;
+            const dh: i64 = d.h;
+            if (probe_x >= dx and probe_x < dx + dw and
+                probe_y >= dy and probe_y < dy + dh)
             {
                 target = d;
                 break;
@@ -336,10 +340,14 @@ pub fn fitWindowToDisplays(state: WindowState, displays: []const DisplayBounds) 
     if (d.w > 0) out.width = @min(out.width, @max(MIN_WINDOW_W, d.w));
     if (d.h > 0) out.height = @min(out.height, @max(MIN_WINDOW_H, d.h));
     if (out.x != null and out.y != null) {
-        const max_x = d.x + @max(0, d.w - out.width);
-        const max_y = d.y + @max(0, d.h - out.height);
-        out.x = std.math.clamp(out.x.?, d.x, max_x);
-        out.y = std.math.clamp(out.y.?, d.y, max_y);
+        const dx: i64 = d.x;
+        const dy: i64 = d.y;
+        const max_x = dx + @max(0, @as(i64, d.w) - out.width);
+        const max_y = dy + @max(0, @as(i64, d.h) - out.height);
+        const cx = std.math.clamp(@as(i64, out.x.?), dx, max_x);
+        const cy = std.math.clamp(@as(i64, out.y.?), dy, max_y);
+        out.x = @intCast(std.math.clamp(cx, std.math.minInt(i32), std.math.maxInt(i32)));
+        out.y = @intCast(std.math.clamp(cy, std.math.minInt(i32), std.math.maxInt(i32)));
     }
     return out;
 }
@@ -701,6 +709,30 @@ test "window state round-trips and clamps against connected displays" {
     try testing.expect(rescued.x == null and rescued.y == null);
     try testing.expectEqual(@as(i32, 1512), rescued.width);
     try testing.expectEqual(@as(i32, 910), rescued.height);
+}
+
+test "window state with extreme saved coordinates does not overflow" {
+    const displays = [_]DisplayBounds{
+        .{ .x = 0, .y = 25, .w = 1512, .h = 910 },
+    };
+    const from_text = parseWindowState(
+        "width = 1200\nheight = 720\nx = 2147483647\ny = -2147483648\nmaximized = false\n",
+    ).?;
+    const fitted = fitWindowToDisplays(from_text, &displays);
+    try testing.expect(fitted.x == null and fitted.y == null);
+
+    const extreme_displays = [_]DisplayBounds{
+        .{ .x = std.math.maxInt(i32) - 500, .y = std.math.maxInt(i32) - 500, .w = 1512, .h = 910 },
+    };
+    const near_edge = WindowState{
+        .width = 1200,
+        .height = 720,
+        .x = std.math.maxInt(i32) - 10,
+        .y = std.math.maxInt(i32) - 10,
+    };
+    const clamped = fitWindowToDisplays(near_edge, &extreme_displays);
+    try testing.expect(clamped.x != null and clamped.x.? >= extreme_displays[0].x);
+    try testing.expect(clamped.y != null and clamped.y.? >= extreme_displays[0].y);
 }
 
 test "parse reads window_width, window_height, and remember_window" {
